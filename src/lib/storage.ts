@@ -1,12 +1,19 @@
-import { SavedSignature, StoredDocumentSummary, StudioDocument } from '../types/pdf';
+import {
+  CustomFontAsset,
+  SavedSignature,
+  StoredDocumentSummary,
+  StudioDocument,
+} from '../types/pdf';
 
 const DB_NAME = 'folio_pdf_studio_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_DOCS = 'documents';
 const STORE_SIGS = 'signatures';
+const STORE_FONTS = 'fonts';
 
 const memoryDocs = new Map<string, StudioDocument>();
 const memorySigs = new Map<string, SavedSignature>();
+const memoryFonts = new Map<string, CustomFontAsset>();
 
 function openDatabase(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') {
@@ -22,6 +29,9 @@ function openDatabase(): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(STORE_SIGS)) {
           db.createObjectStore(STORE_SIGS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_FONTS)) {
+          db.createObjectStore(STORE_FONTS, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -209,3 +219,66 @@ export async function deleteSignatureFromDb(id: string): Promise<void> {
     }
   });
 }
+
+export async function listCustomFonts(): Promise<CustomFontAsset[]> {
+  const db = await openDatabase();
+  if (!db) {
+    return Array.from(memoryFonts.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_FONTS, 'readonly');
+      const req = tx.objectStore(STORE_FONTS).getAll();
+      req.onsuccess = () => {
+        const raw = (req.result || []) as CustomFontAsset[];
+        const hydrated = raw.map((f) => ({
+          ...f,
+          bytes: f.bytes instanceof Uint8Array ? f.bytes : new Uint8Array(f.bytes),
+        }));
+        resolve(hydrated.sort((a, b) => b.createdAt - a.createdAt));
+      };
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+export async function saveCustomFontToDb(asset: CustomFontAsset): Promise<void> {
+  memoryFonts.set(asset.id, asset);
+  const db = await openDatabase();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_FONTS, 'readwrite');
+      tx.objectStore(STORE_FONTS).put({
+        ...asset,
+        bytes: new Uint8Array(asset.bytes),
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function deleteCustomFontFromDb(id: string): Promise<void> {
+  memoryFonts.delete(id);
+  const db = await openDatabase();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_FONTS, 'readwrite');
+      tx.objectStore(STORE_FONTS).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+

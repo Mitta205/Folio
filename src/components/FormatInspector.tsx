@@ -1,14 +1,17 @@
 import React from 'react';
 import {
+  AlertTriangle,
   AlignCenter,
   AlignJustify,
   AlignLeft,
   AlignRight,
   Bold,
+  CheckCircle2,
   Copy,
   Download,
   FilePlus2,
   FolderPlus,
+  Globe,
   Italic,
   Minus,
   Pipette,
@@ -17,8 +20,11 @@ import {
   Strikethrough,
   Trash2,
   Underline,
+  Upload,
 } from 'lucide-react';
 import {
+  CustomFontAsset,
+  FontAuditEntry,
   OverlayItem,
   PageDescriptor,
   PdfFontFamily,
@@ -29,6 +35,7 @@ import {
   TextStyle,
   ToolType,
 } from '../types/pdf';
+import { resolveFontForFamily } from '../lib/fontRegistry';
 import { ActiveToolDefaults } from './PdfPageCanvas';
 
 interface FormatInspectorProps {
@@ -38,6 +45,8 @@ interface FormatInspectorProps {
   activeTool: ToolType;
   toolDefaults: ActiveToolDefaults;
   eyedropperActive: boolean;
+  customFonts: CustomFontAsset[];
+  fontAudit: FontAuditEntry[];
   onToggleEyedropper: () => void;
   onUpdateToolDefaults: (patch: Partial<ActiveToolDefaults>) => void;
   onUpdateTextBlock: (
@@ -59,6 +68,8 @@ interface FormatInspectorProps {
   onInsertBlankPage: () => void;
   onTriggerMergePdf: () => void;
   onExportPdf: () => void;
+  onUploadFontForFamily: (targetPdfFamily?: string) => void;
+  onOpenFontsAudit: () => void;
 }
 
 const INK_SWATCHES = ['#111827', '#1E3A8A', '#1D4ED8', '#374151', '#0F766E', '#B91C1C', '#FFFFFF'];
@@ -72,6 +83,8 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
   activeTool,
   toolDefaults,
   eyedropperActive,
+  customFonts,
+  fontAudit,
   onToggleEyedropper,
   onUpdateToolDefaults,
   onUpdateTextBlock,
@@ -83,6 +96,8 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
   onInsertBlankPage,
   onTriggerMergePdf,
   onExportPdf,
+  onUploadFontForFamily,
+  onOpenFontsAudit,
 }) => {
   const selectedPage = selection ? doc.pages.find((p) => p.id === selection.pageId) || null : null;
   const selectedBlock =
@@ -117,9 +132,21 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
         ? 'transparent'
         : 'custom';
 
+    const activeFontFamilyName = s.customFontFamily || selectedBlock.detectedFontFamily || '';
+    const fontResolution = activeFontFamilyName
+      ? resolveFontForFamily(activeFontFamilyName, s.fontFamily, customFonts)
+      : null;
+
+    const currentSelectValue = s.customFontId
+      ? `custom:${s.customFontId}`
+      : activeFontFamilyName &&
+        !['Helvetica', 'Times Roman', 'Courier'].includes(activeFontFamilyName)
+      ? `detected:${activeFontFamilyName}`
+      : `std:${s.fontFamily}`;
+
     return (
-      <aside className="w-[276px] shrink-0 bg-white border-l border-[#E2E5EC] flex flex-col h-full overflow-y-auto studio-scroll">
-        <div className="px-4 py-3.5 border-b border-[#E2E5EC]">
+      <div className="flex-1 flex flex-col min-h-0 overflow-y-auto studio-scroll bg-white">
+        <div className="px-4 py-3 border-b border-[#E2E5EC]">
           <h2 className="font-display text-[13px] font-semibold text-[#111827]">
             Text Formatting
           </h2>
@@ -129,20 +156,114 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
           </p>
         </div>
 
+        {/* Detected Font Recognition Banner */}
+        {selectedBlock.detectedFontFamily && fontResolution && (
+          <div
+            className={`px-4 py-3 border-b border-[#E2E5EC] space-y-1.5 ${
+              fontResolution.status === 'missing' ? 'bg-[#FFFBEB]/70' : 'bg-[#F8F9FB]'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-[#6B7280]">Detected PDF Font</span>
+              <span className="font-mono text-[10px] text-[#6B7280] truncate max-w-[130px]">
+                {selectedBlock.detectedPdfFont || selectedBlock.detectedFontFamily}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 text-xs font-medium text-[#111827]">
+              {fontResolution.status === 'missing' ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+              ) : fontResolution.status === 'web' ? (
+                <Globe className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A] shrink-0" />
+              )}
+              <span className="truncate">{fontResolution.matchedFontLabel}</span>
+            </div>
+            {fontResolution.status === 'missing' && (
+              <div className="space-y-1.5 pt-0.5">
+                <p className="text-[11px] leading-relaxed text-[#92400E]">
+                  {fontResolution.installAdvice}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onUploadFontForFamily(selectedBlock.detectedFontFamily)}
+                  className="h-7 px-2.5 text-[11px] font-medium text-[#1D4ED8] bg-white hover:bg-[#EFF6FF] border border-[#BFDBFE] rounded inline-flex items-center gap-1 transition-colors"
+                >
+                  <Upload className="w-3 h-3" />
+                  Upload {selectedBlock.detectedFontFamily} TTF/OTF
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Typography */}
         <div className="px-4 py-4 border-b border-[#E2E5EC] space-y-3.5">
-          <div className="text-[11px] font-medium text-[#6B7280]">Typography</div>
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-[#6B7280]">Typography</span>
+            <button
+              type="button"
+              onClick={onOpenFontsAudit}
+              className="text-[11px] font-medium text-[#1D4ED8] hover:underline"
+            >
+              Font audit
+            </button>
+          </div>
 
           <div>
             <label className="block text-[11px] text-[#4B5563] mb-1">Font Family</label>
             <select
-              value={s.fontFamily}
-              onChange={(e) => updateStyle({ fontFamily: e.target.value as PdfFontFamily })}
+              value={currentSelectValue}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v.startsWith('std:')) {
+                  const fam = v.slice(4) as PdfFontFamily;
+                  updateStyle({
+                    fontFamily: fam,
+                    customFontId: undefined,
+                    customFontFamily:
+                      fam === 'serif' ? 'Times Roman' : fam === 'mono' ? 'Courier' : 'Helvetica',
+                  });
+                } else if (v.startsWith('custom:')) {
+                  const id = v.slice(7);
+                  const cf = customFonts.find((f) => f.id === id);
+                  if (cf) {
+                    updateStyle({
+                      customFontId: cf.id,
+                      customFontFamily: cf.familyName,
+                    });
+                  }
+                } else if (v.startsWith('detected:')) {
+                  updateStyle({
+                    customFontId: undefined,
+                    customFontFamily: v.slice(9),
+                  });
+                }
+              }}
               className="w-full h-8 px-2.5 text-xs bg-[#F8F9FB] border border-[#E2E5EC] rounded-md text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
             >
-              <option value="sans">Helvetica / Sans-Serif</option>
-              <option value="serif">Times / Editorial Serif</option>
-              <option value="mono">Courier / Monospace</option>
+              {selectedBlock.detectedFontFamily &&
+                !['Helvetica', 'Times Roman', 'Courier'].includes(
+                  selectedBlock.detectedFontFamily
+                ) && (
+                  <option value={`detected:${selectedBlock.detectedFontFamily}`}>
+                    {selectedBlock.detectedFontFamily} (Original PDF Font)
+                  </option>
+                )}
+              {customFonts.length > 0 && (
+                <optgroup label="Uploaded Custom Fonts (Embedded)">
+                  {customFonts.map((cf) => (
+                    <option key={cf.id} value={`custom:${cf.id}`}>
+                      {cf.familyName} (TTF/OTF)
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="PDF Standard Fonts">
+                <option value="std:sans">Helvetica / Sans-Serif</option>
+                <option value="std:serif">Times / Editorial Serif</option>
+                <option value="std:mono">Courier / Monospace</option>
+              </optgroup>
             </select>
           </div>
 
@@ -458,15 +579,15 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
             </div>
           </div>
         </div>
-      </aside>
+      </div>
     );
   }
 
   // --- OVERLAY INSPECTOR ---
   if (selectedOverlay && selectedPage) {
     return (
-      <aside className="w-[276px] shrink-0 bg-white border-l border-[#E2E5EC] flex flex-col h-full overflow-y-auto studio-scroll">
-        <div className="px-4 py-3.5 border-b border-[#E2E5EC]">
+      <div className="flex-1 flex flex-col min-h-0 overflow-y-auto studio-scroll bg-white">
+        <div className="px-4 py-3 border-b border-[#E2E5EC]">
           <h2 className="font-display text-[13px] font-semibold text-[#111827] capitalize">
             {selectedOverlay.type === 'shape'
               ? `${selectedOverlay.shapeKind} Shape`
@@ -733,7 +854,7 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
             </button>
           </div>
         </div>
-      </aside>
+      </div>
     );
   }
 
@@ -743,11 +864,12 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
     0
   );
   const totalOverlays = doc.pages.reduce((sum, p) => sum + p.overlays.length, 0);
+  const missingFonts = fontAudit.filter((f) => f.status === 'missing').length;
 
   return (
-    <aside className="w-[276px] shrink-0 bg-white border-l border-[#E2E5EC] flex flex-col h-full overflow-y-auto studio-scroll">
-      <div className="px-4 py-3.5 border-b border-[#E2E5EC]">
-        <h2 className="font-display text-[13px] font-semibold text-[#111827]">Inspector</h2>
+    <div className="flex-1 flex flex-col min-h-0 overflow-y-auto studio-scroll bg-white">
+      <div className="px-4 py-3 border-b border-[#E2E5EC]">
+        <h2 className="font-display text-[13px] font-semibold text-[#111827]">Document Properties</h2>
         <p className="text-[11px] text-[#6B7280] mt-0.5">
           Click any paragraph to edit text directly
         </p>
@@ -900,6 +1022,19 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
             <dt className="text-[#6B7280]">Annotations & Media</dt>
             <dd className="font-mono tabular-nums text-[#111827]">{totalOverlays}</dd>
           </div>
+          <div className="flex items-center justify-between">
+            <dt className="text-[#6B7280]">Fonts Detected</dt>
+            <dd>
+              <button
+                type="button"
+                onClick={onOpenFontsAudit}
+                className="font-mono tabular-nums text-[#1D4ED8] hover:underline"
+              >
+                {fontAudit.length}
+                {missingFonts > 0 ? ` (${missingFonts} missing)` : ''}
+              </button>
+            </dd>
+          </div>
         </dl>
       </div>
 
@@ -935,9 +1070,9 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
       {/* Quiet Editing Tip */}
       <div className="mt-auto px-4 py-3.5 border-t border-[#E2E5EC] bg-[#F8F9FB]">
         <p className="text-[11px] leading-relaxed text-[#6B7280]">
-          Double-click any text block on the page to edit copy directly. Drag side handles to reflow lines, or revert any edited block to its original PDF text.
+          Double-click any text block on the page to edit copy directly. Drag side handles to reflow lines, or open the Assistant tab to summarize and preview edits.
         </p>
       </div>
-    </aside>
+    </div>
   );
 };

@@ -8,6 +8,7 @@ import {
   TextStyle,
   createId,
 } from '../types/pdf';
+import { parsePdfFontName } from './fontRegistry';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
 
@@ -128,6 +129,8 @@ interface RawSpan {
   fontFamily: PdfFontFamily;
   bold: boolean;
   italic: boolean;
+  detectedPdfFont: string;
+  detectedFontFamily: string;
 }
 
 interface ClusteredLine {
@@ -141,62 +144,15 @@ interface ClusteredLine {
   fontFamily: PdfFontFamily;
   bold: boolean;
   italic: boolean;
+  detectedPdfFont: string;
+  detectedFontFamily: string;
   rect: Rect;
-}
-
-function detectFontAttributes(
-  fontName: string,
-  styleInfo?: { fontFamily?: string }
-): { fontFamily: PdfFontFamily; bold: boolean; italic: boolean } {
-  const combined = `${fontName || ''} ${styleInfo?.fontFamily || ''}`.toLowerCase();
-
-  let fontFamily: PdfFontFamily = 'sans';
-  if (
-    combined.includes('courier') ||
-    combined.includes('mono') ||
-    combined.includes('consolas') ||
-    combined.includes('menlo') ||
-    combined.includes('code')
-  ) {
-    fontFamily = 'mono';
-  } else if (
-    combined.includes('times') ||
-    combined.includes('serif') ||
-    combined.includes('georgia') ||
-    combined.includes('garamond') ||
-    combined.includes('palatino') ||
-    combined.includes('cambria') ||
-    combined.includes('book') ||
-    combined.includes('playfair')
-  ) {
-    if (!combined.includes('sans-serif') && !combined.includes('sans')) {
-      fontFamily = 'serif';
-    }
-  }
-
-  const bold =
-    combined.includes('bold') ||
-    combined.includes('black') ||
-    combined.includes('heavy') ||
-    combined.includes('demi') ||
-    combined.includes('semibold') ||
-    combined.includes('medium') ||
-    /[-_]bd\b/.test(combined) ||
-    /[-_]b\b/.test(combined);
-
-  const italic =
-    combined.includes('italic') ||
-    combined.includes('oblique') ||
-    combined.includes('slant') ||
-    /[-_]it\b/.test(combined) ||
-    /[-_]i\b/.test(combined);
-
-  return { fontFamily, bold, italic };
 }
 
 /**
  * Extracts raw PDF text runs and intelligently reconstructs Acrobat-style
- * editable paragraph/heading/cell text blocks with accurate geometry and metrics.
+ * editable paragraph/heading/cell text blocks with accurate geometry and metrics,
+ * including true PostScript font name recognition from the PDF font table.
  */
 export async function extractPageTextBlocks(
   sourceId: string,
@@ -208,10 +164,37 @@ export async function extractPageTextBlocks(
   const page = await doc.getPage(pageNumber);
   const effectiveRotation = ((page.rotate || 0) + rotation) % 360;
   const viewport = page.getViewport({ scale: 1, rotation: effectiveRotation });
+
+  // Populate page.commonObjs font dictionary so we can read real PostScript font names
+  try {
+    await page.getOperatorList();
+  } catch {
+    // Fallback to textContent styles if operator list fails
+  }
+
   const textContent = await page.getTextContent();
 
   const rawSpans: RawSpan[] = [];
   const styles = (textContent.styles || {}) as Record<string, { fontFamily?: string }>;
+  const resolvedFontNameCache = new Map<string, string>();
+
+  const getTrueFontName = (resourceName: string): string => {
+    const cached = resolvedFontNameCache.get(resourceName);
+    if (cached) return cached;
+    let resolved = resourceName;
+    try {
+      if (page.commonObjs && page.commonObjs.has(resourceName)) {
+        const obj = page.commonObjs.get(resourceName) as { name?: string } | undefined;
+        if (obj && typeof obj.name === 'string' && obj.name.trim()) {
+          resolved = obj.name.trim();
+        }
+      }
+    } catch {
+      // Keep resourceName fallback
+    }
+    resolvedFontNameCache.set(resourceName, resolved);
+    return resolved;
+  };
 
   for (const item of textContent.items) {
     if (!('str' in item)) continue;
@@ -226,7 +209,8 @@ export async function extractPageTextBlocks(
     const topY = baselineY - fontSize * 0.88;
     const height = fontSize * 1.18;
 
-    const attrs = detectFontAttributes(item.fontName, styles[item.fontName]);
+    const realPdfFontName = getTrueFontName(item.fontName);
+    const parsedFont = parsePdfFontName(realPdfFontName, styles[item.fontName]?.fontFamily);
 
     rawSpans.push({
       str,
@@ -236,7 +220,11 @@ export async function extractPageTextBlocks(
       width,
       height,
       fontSize,
-      ...attrs,
+      fontFamily: parsedFont.fallbackCategory,
+      bold: parsedFont.bold,
+      italic: parsedFont.italic,
+      detectedPdfFont: parsedFont.rawName,
+      detectedFontFamily: parsedFont.canonicalFamily,
     });
   }
 
@@ -293,6 +281,8 @@ export async function extractPageTextBlocks(
       fontFamily: span.fontFamily,
       bold: span.bold,
       italic: span.italic,
+      detectedPdfFont: span.detectedPdfFont,
+      detectedFontFamily: span.detectedFontFamily,
       rect: { x: span.x, y: span.y, width: span.width, height: span.height },
     });
   }
@@ -394,6 +384,7 @@ export async function extractPageTextBlocks(
       letterSpacing: 0,
       backgroundColor: 'auto',
       sampledBackgroundColor: '#FFFFFF',
+      customFontFamily: first.detectedFontFamily,
     };
 
     const rect: Rect = {
@@ -407,6 +398,8 @@ export async function extractPageTextBlocks(
       id: createId('tb'),
       isOriginal: true,
       isModified: false,
+      detectedPdfFont: first.detectedPdfFont,
+      detectedFontFamily: first.detectedFontFamily,
       originalText: combinedText,
       originalRect: { ...rect },
       originalLineRects: group.map((l) => ({

@@ -7,7 +7,9 @@ import {
   degrees,
   rgb,
 } from 'pdf-lib';
+import fontkit from '@pdf-lib/fontkit';
 import {
+  CustomFontAsset,
   ImageOverlay,
   InkOverlay,
   MarkupOverlay,
@@ -17,6 +19,7 @@ import {
   StudioDocument,
   TextBlock,
 } from '../types/pdf';
+import { findCustomFontForBlock } from './fontRegistry';
 
 function hexToRgb(hex: string): RGB {
   const clean = hex.replace('#', '').trim();
@@ -154,7 +157,8 @@ function drawTextBlockOnPdfPage(
   page: PDFPage,
   block: TextBlock,
   pageHeight: number,
-  fonts: FontMap
+  fonts: FontMap,
+  customFont?: PDFFont
 ): void {
   const shouldMaskOriginal = block.isOriginal && block.isModified;
   const shouldRenderText = block.isModified || !block.isOriginal;
@@ -199,7 +203,10 @@ function drawTextBlockOnPdfPage(
 
   if (!shouldRenderText || !block.text.trim()) return;
 
-  const font = fonts[fontKey(style.fontFamily, style.bold, style.italic)] || fonts[fontKey('sans', false, false)];
+  const font =
+    customFont ||
+    fonts[fontKey(style.fontFamily, style.bold, style.italic)] ||
+    fonts[fontKey('sans', false, false)];
   const color = hexToRgb(style.color);
   const lines = wrapParagraphForPdf(
     block.text,
@@ -487,14 +494,17 @@ async function drawImageOverlay(
  */
 export async function exportStudioDocumentToPdf(
   doc: StudioDocument,
-  pageIdsFilter?: Set<string>
+  pageIdsFilter?: Set<string>,
+  customFonts: CustomFontAsset[] = []
 ): Promise<Uint8Array> {
   const outputPdf = await PDFDocument.create();
+  outputPdf.registerFontkit(fontkit);
   outputPdf.setTitle(doc.title);
   outputPdf.setCreator('Folio PDF Studio');
   outputPdf.setProducer('Folio PDF Studio');
 
   const fonts = await embedFontSuite(outputPdf);
+  const embeddedCustomFonts = new Map<string, PDFFont>();
   const loadedSourcePdfs = new Map<string, PDFDocument>();
 
   const targetPages = pageIdsFilter
@@ -549,7 +559,22 @@ export async function exportStudioDocumentToPdf(
 
     // 2. Render background-matched text replacements and new text boxes as selectable vector text
     for (const block of pageDesc.textBlocks) {
-      drawTextBlockOnPdfPage(outPage, block, pageDesc.height, fonts);
+      let customPdfFont: PDFFont | undefined;
+      if (block.isModified || !block.isOriginal) {
+        const matchedAsset = findCustomFontForBlock(block, customFonts);
+        if (matchedAsset) {
+          customPdfFont = embeddedCustomFonts.get(matchedAsset.id);
+          if (!customPdfFont) {
+            try {
+              customPdfFont = await outputPdf.embedFont(matchedAsset.bytes, { subset: true });
+              embeddedCustomFonts.set(matchedAsset.id, customPdfFont);
+            } catch {
+              customPdfFont = undefined;
+            }
+          }
+        }
+      }
+      drawTextBlockOnPdfPage(outPage, block, pageDesc.height, fonts, customPdfFont);
     }
 
     // 3. Render overlays (highlights, shapes, ink, images, signatures, notes)

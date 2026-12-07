@@ -1,21 +1,32 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
   FilePlus2,
   FileText,
   FolderOpen,
   FolderPlus,
+  Globe,
   Layers,
   MessageSquare,
   RotateCw,
   Trash2,
+  Type,
+  Upload,
 } from 'lucide-react';
-import { NoteOverlay, StoredDocumentSummary, StudioDocument } from '../types/pdf';
+import {
+  CustomFontAsset,
+  FontAuditEntry,
+  NoteOverlay,
+  StoredDocumentSummary,
+  StudioDocument,
+} from '../types/pdf';
 import { SAMPLE_PDF_CATALOG } from '../lib/samplePdfs';
 import { PageThumbnail } from './PageThumbnail';
 
-export type LeftRailTab = 'pages' | 'comments' | 'files';
+export type LeftRailTab = 'pages' | 'comments' | 'fonts' | 'files';
 
 interface LeftStudioRailProps {
   doc: StudioDocument;
@@ -23,6 +34,8 @@ interface LeftStudioRailProps {
   activePageId: string | null;
   recentDocs: StoredDocumentSummary[];
   noteNumbersById: Map<string, number>;
+  fontAudit: FontAuditEntry[];
+  customFonts: CustomFontAsset[];
   onChangeTab: (tab: LeftRailTab) => void;
   onSelectPage: (pageId: string) => void;
   onReorderPages: (fromIdx: number, toIdx: number) => void;
@@ -36,6 +49,8 @@ interface LeftStudioRailProps {
   onLoadSamplePdf: (sampleId: string) => void;
   onLoadSavedDoc: (docId: string) => void;
   onDeleteSavedDoc: (docId: string) => void;
+  onUploadFontForFamily: (targetPdfFamily?: string) => void;
+  onDeleteCustomFont: (fontId: string) => void;
 }
 
 export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
@@ -44,6 +59,8 @@ export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
   activePageId,
   recentDocs,
   noteNumbersById,
+  fontAudit,
+  customFonts,
   onChangeTab,
   onSelectPage,
   onReorderPages,
@@ -57,6 +74,8 @@ export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
   onLoadSamplePdf,
   onLoadSavedDoc,
   onDeleteSavedDoc,
+  onUploadFontForFamily,
+  onDeleteCustomFont,
 }) => {
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [commentFilter, setCommentFilter] = useState<'all' | 'open' | 'resolved'>('all');
@@ -76,13 +95,16 @@ export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
     return true;
   });
 
+  const missingFontCount = fontAudit.filter((f) => f.status === 'missing').length;
+
   return (
-    <aside className="w-[236px] shrink-0 bg-white border-r border-[#E2E5EC] flex flex-col h-full overflow-hidden">
-      {/* Clean 3-tab selector */}
-      <div className="grid grid-cols-3 border-b border-[#E2E5EC] shrink-0">
+    <aside className="w-[248px] shrink-0 bg-white border-r border-[#E2E5EC] flex flex-col h-full overflow-hidden">
+      {/* Clean 4-tab selector */}
+      <div className="grid grid-cols-4 border-b border-[#E2E5EC] shrink-0">
         {[
           { id: 'pages', label: 'Pages', icon: Layers },
           { id: 'comments', label: 'Notes', icon: MessageSquare },
+          { id: 'fonts', label: 'Fonts', icon: Type },
           { id: 'files', label: 'Files', icon: FileText },
         ].map((tab) => {
           const Icon = tab.icon;
@@ -92,7 +114,7 @@ export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
               key={tab.id}
               type="button"
               onClick={() => onChangeTab(tab.id as LeftRailTab)}
-              className={`h-10 text-xs font-medium flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap ${
+              className={`h-10 text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 border-b-2 transition-colors whitespace-nowrap ${
                 active
                   ? 'border-[#1D4ED8] text-[#1D4ED8] bg-[#EFF6FF]/40'
                   : 'border-transparent text-[#6B7280] hover:text-[#111827]'
@@ -133,7 +155,7 @@ export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
                       : 'bg-[#F8F9FB] border-transparent hover:border-[#CBD5E1]'
                   }`}
                 >
-                  <PageThumbnail page={page} sourceBytes={sourceBytes} targetWidth={148} />
+                  <PageThumbnail page={page} sourceBytes={sourceBytes} targetWidth={154} />
                   <div className="mt-2 flex items-center justify-between px-1">
                     <span
                       className={`text-[11px] font-mono tabular-nums ${
@@ -243,6 +265,141 @@ export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
                   </button>
                 );
               })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* FONTS RECOGNITION & AUDIT TAB */}
+      {activeTab === 'fonts' && (
+        <div className="flex-1 flex flex-col overflow-hidden">
+          <div className="p-3 border-b border-[#E2E5EC] space-y-2">
+            <div className="flex items-center justify-between text-[11px] text-[#6B7280] font-mono tabular-nums">
+              <span>{fontAudit.length} detected</span>
+              <span>
+                {missingFontCount > 0 ? `${missingFontCount} install needed` : 'All matched'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onUploadFontForFamily(undefined)}
+              className="w-full h-8 px-3 text-xs font-medium text-[#111827] bg-[#F8F9FB] hover:bg-[#ECEFF4] border border-[#E2E5EC] rounded-md flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              Upload .TTF / .OTF Font
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto studio-scroll p-3 space-y-3">
+            {fontAudit.length === 0 ? (
+              <p className="text-xs text-[#6B7280] py-6 text-center">
+                No text fonts detected in this document yet.
+              </p>
+            ) : (
+              fontAudit.map((entry) => {
+                const isMissing = entry.status === 'missing';
+                const isWeb = entry.status === 'web';
+                const isCustom = entry.status === 'custom';
+                return (
+                  <div
+                    key={entry.canonicalFamily}
+                    className={`p-2.5 rounded-lg border space-y-1.5 ${
+                      isMissing
+                        ? 'border-[#FDE68A] bg-[#FFFBEB]/60'
+                        : 'border-[#E2E5EC] bg-[#F8F9FB]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div
+                          className="text-xs font-semibold text-[#111827] truncate"
+                          style={{ fontFamily: entry.activeCssFamily }}
+                        >
+                          {entry.canonicalFamily}
+                        </div>
+                        {entry.rawPdfFonts.length > 0 && (
+                          <div className="text-[10px] font-mono text-[#6B7280] truncate">
+                            {entry.rawPdfFonts[0]}
+                            {entry.rawPdfFonts.length > 1
+                              ? ` +${entry.rawPdfFonts.length - 1}`
+                              : ''}
+                          </div>
+                        )}
+                      </div>
+                      <span className="text-[10px] font-mono tabular-nums text-[#6B7280] shrink-0">
+                        {entry.blockCount} blk
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 text-[11px]">
+                      {isMissing ? (
+                        <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                      ) : isWeb ? (
+                        <Globe className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A] shrink-0" />
+                      )}
+                      <span
+                        className={`font-medium ${
+                          isMissing
+                            ? 'text-[#B45309]'
+                            : isCustom
+                            ? 'text-[#16A34A]'
+                            : 'text-[#374151]'
+                        }`}
+                      >
+                        {entry.matchedFontLabel}
+                      </span>
+                    </div>
+
+                    <p className="text-[11px] leading-relaxed text-[#4B5563]">
+                      {entry.installAdvice}
+                    </p>
+
+                    {entry.status !== 'standard' && (
+                      <button
+                        type="button"
+                        onClick={() => onUploadFontForFamily(entry.canonicalFamily)}
+                        className="mt-1 w-full h-7 px-2 text-[11px] font-medium text-[#1D4ED8] bg-white hover:bg-[#EFF6FF] border border-[#BFDBFE] rounded flex items-center justify-center gap-1 transition-colors"
+                      >
+                        <Upload className="w-3 h-3" />
+                        {isCustom ? 'Replace TTF/OTF' : `Bind ${entry.canonicalFamily} TTF/OTF`}
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+
+            {customFonts.length > 0 && (
+              <div className="pt-2 border-t border-[#E2E5EC] space-y-1.5">
+                <div className="text-[11px] font-medium text-[#6B7280]">
+                  Installed Studio Fonts ({customFonts.length})
+                </div>
+                {customFonts.map((cf) => (
+                  <div
+                    key={cf.id}
+                    className="flex items-center justify-between p-2 rounded-md border border-[#E2E5EC] bg-white"
+                  >
+                    <div className="min-w-0 pr-2">
+                      <div className="text-xs font-medium text-[#111827] truncate">
+                        {cf.familyName}
+                      </div>
+                      <div className="text-[10px] font-mono text-[#6B7280] truncate">
+                        {cf.fileName}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteCustomFont(cf.id)}
+                      title="Remove uploaded font"
+                      className="p-1 text-[#9CA3AF] hover:text-[#DC2626] rounded"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         </div>

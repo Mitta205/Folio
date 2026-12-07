@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { RotateCcw, Trash2, Copy, MessageSquare, Check } from 'lucide-react';
 import {
+  CustomFontAsset,
   ImageOverlay,
   InkOverlay,
   MarkupOverlay,
@@ -14,13 +15,13 @@ import {
   TextBlock,
   ToolType,
   createId,
-  fontFamilyToCss,
 } from '../types/pdf';
 import {
   renderPdfPageToCanvas,
   sampleBlockColorsFromCanvas,
   samplePixelColorAtPoint,
 } from '../lib/pdfEngine';
+import { resolveBlockCssFont } from '../lib/fontRegistry';
 
 export interface ActiveToolDefaults {
   markupColor: string;
@@ -55,6 +56,8 @@ interface PdfPageCanvasProps {
   searchMatches: SearchMatch[];
   activeSearchMatch: SearchMatch | null;
   noteNumbersById: Map<string, number>;
+  customFonts: CustomFontAsset[];
+  highlightedBlockId?: string | null;
   onSelect: (target: SelectionTarget | null) => void;
   onStartEditBlock: (pageId: string, blockId: string) => void;
   onStopEditBlock: () => void;
@@ -161,6 +164,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   searchMatches,
   activeSearchMatch,
   noteNumbersById,
+  customFonts,
+  highlightedBlockId,
   onSelect,
   onStartEditBlock,
   onStopEditBlock,
@@ -847,6 +852,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             const isSearchHit = pageSearchBlockIds.has(block.id);
             const isActiveSearchHit =
               activeSearchMatch?.pageId === page.id && activeSearchMatch?.blockId === block.id;
+            const isAiHovered = highlightedBlockId === block.id;
+            const resolvedCssFont = resolveBlockCssFont(block, customFonts);
             const canInteract =
               !eyedropperActive &&
               !pendingAsset &&
@@ -898,14 +905,16 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                   top: block.y * zoom,
                   width: Math.max(24, block.width * zoom),
                   minHeight: Math.max(14, block.height * zoom),
-                  backgroundColor: isActiveSearchHit
+                  backgroundColor: isAiHovered
+                    ? 'rgba(29, 78, 216, 0.16)'
+                    : isActiveSearchHit
                     ? 'rgba(29, 78, 216, 0.18)'
                     : isSearchHit
                     ? 'rgba(245, 158, 11, 0.24)'
                     : explicitBg,
                   outline: isEditing
                     ? '1.5px solid #1D4ED8'
-                    : isSelected
+                    : isSelected || isAiHovered
                     ? '1.5px solid #1D4ED8'
                     : isActiveSearchHit
                     ? '1.5px solid #1D4ED8'
@@ -999,7 +1008,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                     placeholder="Type text..."
                     className="w-full h-full bg-transparent resize-none overflow-hidden focus:outline-none p-0 m-0 block"
                     style={{
-                      fontFamily: fontFamilyToCss(block.style.fontFamily),
+                      fontFamily: resolvedCssFont,
                       fontSize: `${block.style.fontSize * zoom}px`,
                       fontWeight: block.style.bold ? 700 : 400,
                       fontStyle: block.style.italic ? 'italic' : 'normal',
@@ -1015,7 +1024,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                   <div
                     className="w-full whitespace-pre-wrap break-words m-0 p-0"
                     style={{
-                      fontFamily: fontFamilyToCss(block.style.fontFamily),
+                      fontFamily: resolvedCssFont,
                       fontSize: `${block.style.fontSize * zoom}px`,
                       fontWeight: block.style.bold ? 700 : 400,
                       fontStyle: block.style.italic ? 'italic' : 'normal',

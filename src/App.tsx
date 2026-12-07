@@ -1,8 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Loader2, Upload, X } from 'lucide-react';
+import { Download, Loader2, SlidersHorizontal, Sparkles, Upload, X } from 'lucide-react';
 import {
+  AssistantMessage,
+  AssistantStatusResponse,
+  CustomFontAsset,
+  NoteOverlay,
   OverlayItem,
   PageDescriptor,
+  ProposedAiEdit,
   RotationAngle,
   SavedSignature,
   SearchMatch,
@@ -20,13 +25,20 @@ import {
   extractPageTextBlocks,
   getSourcePageMeta,
 } from './lib/pdfEngine';
+import {
+  buildDocumentFontAudit,
+  registerCustomFontInBrowser,
+} from './lib/fontRegistry';
 import { SAMPLE_PDF_CATALOG, generateSamplePdfBytes } from './lib/samplePdfs';
 import {
+  deleteCustomFontFromDb,
   deleteDocumentFromDb,
   deleteSignatureFromDb,
+  listCustomFonts,
   listDocumentSummaries,
   listSavedSignatures,
   loadDocumentFromDb,
+  saveCustomFontToDb,
   saveDocumentToDb,
   saveSignatureToDb,
 } from './lib/storage';
@@ -39,6 +51,7 @@ import {
 import { StudioToolbar } from './components/StudioToolbar';
 import { LeftRailTab, LeftStudioRail } from './components/LeftStudioRail';
 import { FormatInspector } from './components/FormatInspector';
+import { AssistantPanel } from './components/AssistantPanel';
 import { SignatureModal } from './components/SignatureModal';
 import { OrganizePagesView } from './components/OrganizePagesView';
 import { FindReplaceBar } from './components/FindReplaceBar';
@@ -76,18 +89,30 @@ export default function App() {
   const [leftRailOpen, setLeftRailOpen] = useState(true);
   const [leftRailTab, setLeftRailTab] = useState<LeftRailTab>('pages');
   const [rightInspectorOpen, setRightInspectorOpen] = useState(true);
+  const [rightDockTab, setRightDockTab] = useState<'inspector' | 'assistant'>('inspector');
   const [activePageId, setActivePageId] = useState<string | null>(null);
 
   // Editing, selection & tool state
   const [selection, setSelection] = useState<SelectionTarget | null>(null);
   const [editingBlockId, setEditingBlockId] = useState<string | null>(null);
+  const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
   const [eyedropperActive, setEyedropperActive] = useState(false);
   const [pendingAsset, setPendingAsset] = useState<PendingPlacementAsset | null>(null);
   const [signatureModalOpen, setSignatureModalOpen] = useState(false);
   const [savedSignatures, setSavedSignatures] = useState<SavedSignature[]>([]);
+  const [customFonts, setCustomFonts] = useState<CustomFontAsset[]>([]);
   const [recentDocs, setRecentDocs] = useState<StoredDocumentSummary[]>([]);
   const [isDragOverFile, setIsDragOverFile] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  // Assistant & OpenRouter OAuth PKCE session state (opaque token held strictly in memory)
+  const [openrouterSessionToken, setOpenrouterSessionToken] = useState<string | null>(null);
+  const [assistantStatus, setAssistantStatus] = useState<AssistantStatusResponse | null>(null);
+  const [assistantProvider, setAssistantProvider] = useState<'openrouter' | 'builtin'>('builtin');
+  const [openrouterModel, setOpenrouterModel] = useState('openai/gpt-4o-mini');
+  const [assistantMessages, setAssistantMessages] = useState<AssistantMessage[]>([]);
+  const [assistantBusy, setAssistantBusy] = useState(false);
+  const [assistantError, setAssistantError] = useState<string | null>(null);
 
   // Undo / Redo history stacks (store snapshots of doc.pages)
   const [pastPages, setPastPages] = useState<PageDescriptor[][]>([]);
@@ -118,6 +143,8 @@ export default function App() {
   const openPdfInputRef = useRef<HTMLInputElement>(null);
   const mergePdfInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const fontInputRef = useRef<HTMLInputElement>(null);
+  const pendingFontBindFamilyRef = useRef<string | undefined>(undefined);
   const panStateRef = useRef<{ startX: number; startY: number; scrollL: number; scrollT: number } | null>(null);
   const autoSaveTimerRef = useRef<number | null>(null);
 
@@ -126,7 +153,7 @@ export default function App() {
     setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3200);
+    }, 3400);
   }, []);
 
   const refreshRecentSummaries = useCallback(async () => {
@@ -134,8 +161,102 @@ export default function App() {
     setRecentDocs(summaries);
   }, []);
 
+  const fetchAssistantStatus = useCallback(
+    async (overrideToken?: string | null) => {
+      try {
+        const token = overrideToken !== undefined ? overrideToken : openrouterSessionToken;
+        const headers: Record<string, string> = {};
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const res = await fetch('/api/assistant/status', { headers });
+        if (!res.ok) return;
+        const data = (await res.json()) as AssistantStatusResponse;
+        setAssistantStatus(data);
+        if (data.openrouterModels?.length > 0) {
+          setOpenrouterModel((curr) =>
+            data.openrouterModels.some((m) => m.id === curr)
+              ? curr
+              : data.openrouterModels[0].id
+          );
+        }
+      } catch {
+        // Offline / server starting
+      }
+    },
+    [openrouterSessionToken]
+  );
+
+  // Fetch initial assistant & OpenRouter connection status
+  useEffect(() => {
+    fetchAssistantStatus();
+  }, [fetchAssistantStatus]);
+
+  // Listen for OpenRouter OAuth PKCE popup postMessage callback
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const origin = event.origin || '';
+      if (
+        !origin.endsWith('.run.app') &&
+        !origin.includes('localhost') &&
+        origin !== window.location.origin
+      ) {
+        return;
+      }
+      const data = event.data as {
+        type?: string;
+        sessionToken?: string;
+        error?: string;
+      } | null;
+      if (!data || typeof data !== 'object') return;
+
+      if (data.type === 'OPENROUTER_OAUTH_SUCCESS' && data.sessionToken) {
+        setOpenrouterSessionToken(data.sessionToken);
+        setAssistantProvider('openrouter');
+        setAssistantError(null);
+        fetchAssistantStatus(data.sessionToken);
+        pushToast('Connected OpenRouter account', 'success');
+      } else if (data.type === 'OPENROUTER_OAUTH_ERROR') {
+        setAssistantError(data.error || 'OpenRouter authorization failed.');
+        pushToast('OpenRouter connection was not completed', 'warning');
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [fetchAssistantStatus, pushToast]);
+
+  const handleConnectOpenRouter = async () => {
+    setAssistantError(null);
+    try {
+      const res = await fetch('/api/auth/openrouter/url');
+      if (!res.ok) throw new Error('Could not initialize OpenRouter OAuth flow.');
+      const { url } = (await res.json()) as { url: string };
+      const popup = window.open(url, 'openrouter_oauth', 'width=560,height=680');
+      if (!popup) {
+        setAssistantError('Popup was blocked by your browser. Please allow popups and try again.');
+      }
+    } catch (err) {
+      setAssistantError(err instanceof Error ? err.message : 'Failed to start OpenRouter OAuth.');
+    }
+  };
+
+  const handleDisconnectOpenRouter = async () => {
+    try {
+      const headers: Record<string, string> = {};
+      if (openrouterSessionToken) {
+        headers.Authorization = `Bearer ${openrouterSessionToken}`;
+      }
+      await fetch('/api/auth/openrouter/disconnect', { method: 'POST', headers });
+    } catch {
+      // Clear local state regardless
+    }
+    setOpenrouterSessionToken(null);
+    setAssistantProvider('builtin');
+    await fetchAssistantStatus(null);
+    pushToast('Disconnected OpenRouter session', 'info');
+  };
+
   /**
-   * Builds a new StudioDocument from raw PDF bytes and extracts text blocks for every page.
+   * Builds a new StudioDocument from raw PDF bytes and extracts text blocks + PostScript font names for every page.
    */
   const createDocumentFromPdfBytes = useCallback(
     async (bytes: Uint8Array, title: string): Promise<StudioDocument> => {
@@ -186,6 +307,8 @@ export default function App() {
     setEditingBlockId(null);
     setActivePageId(nextDoc.pages[0]?.id || null);
     setFindQuery('');
+    setAssistantMessages([]);
+    setAssistantError(null);
   }, []);
 
   const loadSamplePdf = useCallback(
@@ -210,18 +333,21 @@ export default function App() {
     [activateDocument, createDocumentFromPdfBytes, pushToast, refreshRecentSummaries]
   );
 
-  // Initial startup: load saved signatures + most recent draft or default sample PDF
+  // Initial startup: load saved signatures, custom fonts, + most recent draft or default sample PDF
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        const [sigs, summaries] = await Promise.all([
+        const [sigs, fonts, summaries] = await Promise.all([
           listSavedSignatures(),
+          listCustomFonts(),
           listDocumentSummaries(),
         ]);
         if (!mounted) return;
         setSavedSignatures(sigs);
+        setCustomFonts(fonts);
         setRecentDocs(summaries);
+        await Promise.all(fonts.map((f) => registerCustomFontInBrowser(f)));
 
         if (summaries.length > 0) {
           const latest = await loadDocumentFromDb(summaries[0].id);
@@ -244,6 +370,62 @@ export default function App() {
       clearPdfJsCache();
     };
   }, []);
+
+  // Live Document Font Audit
+  const fontAudit = useMemo(() => {
+    if (!doc) return [];
+    return buildDocumentFontAudit(doc, customFonts);
+  }, [doc, customFonts]);
+
+  // Custom Font Upload Handler (.ttf / .otf)
+  const triggerUploadFont = (targetPdfFamily?: string) => {
+    pendingFontBindFamilyRef.current = targetPdfFamily;
+    fontInputRef.current?.click();
+  };
+
+  const handleCustomFontFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      const rawBase = file.name.replace(/\.(ttf|otf|woff2?|ttc)$/i, '').replace(/[-_]+/g, ' ').trim();
+      const targetFamily = pendingFontBindFamilyRef.current;
+      const familyName = targetFamily || rawBase || 'Custom Font';
+
+      const asset: CustomFontAsset = {
+        id: createId('fnt'),
+        familyName,
+        fileName: file.name,
+        boundPdfFamilies: targetFamily ? [targetFamily] : [familyName],
+        bytes,
+        createdAt: Date.now(),
+      };
+
+      await registerCustomFontInBrowser(asset);
+      await saveCustomFontToDb(asset);
+      const updatedFonts = await listCustomFonts();
+      setCustomFonts(updatedFonts);
+      pushToast(
+        targetFamily
+          ? `Embedded "${file.name}" for ${targetFamily}`
+          : `Installed studio font "${familyName}"`,
+        'success'
+      );
+    } catch {
+      pushToast('Could not load font file. Please use a valid .ttf or .otf file.', 'error');
+    } finally {
+      pendingFontBindFamilyRef.current = undefined;
+    }
+  };
+
+  const handleDeleteCustomFont = async (fontId: string) => {
+    await deleteCustomFontFromDb(fontId);
+    setCustomFonts(await listCustomFonts());
+    pushToast('Removed uploaded font', 'info');
+  };
 
   // Debounced IndexedDB Auto-Save whenever document changes
   useEffect(() => {
@@ -348,7 +530,6 @@ export default function App() {
             if (p.id !== pageId) return p;
             const target = p.textBlocks.find((b) => b.id === blockId);
             if (!target) return p;
-            // For original PDF text blocks, keep the block as empty+modified so its background mask erases the original PDF glyphs!
             if (target.isOriginal) {
               return {
                 ...p,
@@ -435,7 +616,6 @@ export default function App() {
           const nextBlocks = p.textBlocks.map((b) => {
             const sample = colors.get(b.id);
             if (!sample) return b;
-            // Only update original/unmodified text color & sampled bg
             const needsBgUpdate = b.style.sampledBackgroundColor !== sample.bg;
             const needsFgUpdate = !b.isModified && b.style.color !== sample.fg;
             if (!needsBgUpdate && !needsFgUpdate) return b;
@@ -517,6 +697,245 @@ export default function App() {
     [mutatePages]
   );
 
+  // --- ASSISTANT RUN & DIFF APPLICATION ---
+  const scrollToPage = useCallback((pageId: string) => {
+    setActivePageId(pageId);
+    const el = viewportRef.current?.querySelector(`[data-page-id="${pageId}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, []);
+
+  const activePageIndex = useMemo(() => {
+    if (!doc) return 0;
+    const idx = doc.pages.findIndex((p) => p.id === activePageId);
+    return idx >= 0 ? idx : 0;
+  }, [doc, activePageId]);
+
+  const activePage = doc?.pages[activePageIndex] || null;
+
+  const handleRunAssistant = async (params: {
+    action: 'summarize' | 'edit' | 'chat';
+    prompt: string;
+    scope: 'selected' | 'page' | 'document';
+  }) => {
+    if (!doc || assistantBusy) return;
+    setAssistantError(null);
+
+    const blocksToSend: Array<{ id: string; pageId: string; pageNumber: number; text: string }> = [];
+
+    if (params.scope === 'selected' && selection?.kind === 'textBlock') {
+      const pgIdx = doc.pages.findIndex((p) => p.id === selection.pageId);
+      const pg = doc.pages[pgIdx];
+      const blk = pg?.textBlocks.find((b) => b.id === selection.itemId);
+      if (pg && blk && blk.text.trim()) {
+        blocksToSend.push({
+          id: blk.id,
+          pageId: pg.id,
+          pageNumber: pgIdx + 1,
+          text: blk.text,
+        });
+      }
+    } else if (params.scope === 'page' && activePage) {
+      activePage.textBlocks.forEach((b) => {
+        if (b.text.trim()) {
+          blocksToSend.push({
+            id: b.id,
+            pageId: activePage.id,
+            pageNumber: activePageIndex + 1,
+            text: b.text,
+          });
+        }
+      });
+    } else {
+      doc.pages.forEach((p, idx) => {
+        p.textBlocks.forEach((b) => {
+          if (b.text.trim()) {
+            blocksToSend.push({
+              id: b.id,
+              pageId: p.id,
+              pageNumber: idx + 1,
+              text: b.text,
+            });
+          }
+        });
+      });
+    }
+
+    if (blocksToSend.length === 0) {
+      setAssistantError('No text blocks were found in the selected scope.');
+      return;
+    }
+
+    const userMsg: AssistantMessage = {
+      id: createId('msg'),
+      role: 'user',
+      action: params.action,
+      content: params.prompt,
+      createdAt: Date.now(),
+    };
+    setAssistantMessages((prev) => [...prev, userMsg]);
+    setAssistantBusy(true);
+
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (openrouterSessionToken) {
+        headers.Authorization = `Bearer ${openrouterSessionToken}`;
+      }
+
+      const res = await fetch('/api/assistant/run', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          action: params.action,
+          prompt: params.prompt,
+          provider: assistantProvider,
+          model: assistantProvider === 'openrouter' ? openrouterModel : undefined,
+          scope: params.scope,
+          documentTitle: doc.title,
+          blocks: blocksToSend,
+        }),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        providerUsed?: string;
+        modelUsed?: string;
+        reply?: string;
+        edits?: Array<{
+          blockId: string;
+          pageId: string;
+          pageNumber: number;
+          reason: string;
+          originalText: string;
+          proposedText: string;
+        }>;
+      };
+
+      if (!res.ok) {
+        setAssistantError(data.error || `Assistant error (${res.status}).`);
+        return;
+      }
+
+      const edits: ProposedAiEdit[] = (data.edits || []).map((e) => ({
+        id: createId('ed'),
+        ...e,
+        status: 'pending',
+      }));
+
+      const replyMsg: AssistantMessage = {
+        id: createId('msg'),
+        role: 'assistant',
+        action: params.action,
+        content: data.reply || 'Done.',
+        providerLabel:
+          data.providerUsed === 'openrouter'
+            ? `OpenRouter · ${data.modelUsed}`
+            : 'Built-in Assistant',
+        edits,
+        createdAt: Date.now(),
+      };
+      setAssistantMessages((prev) => [...prev, replyMsg]);
+    } catch {
+      setAssistantError('Network error while contacting the assistant server.');
+    } finally {
+      setAssistantBusy(false);
+    }
+  };
+
+  const handleApplyAiEdit = (messageId: string, edit: ProposedAiEdit) => {
+    handleUpdateTextBlock(
+      edit.pageId,
+      edit.blockId,
+      { text: edit.proposedText, isModified: true },
+      true
+    );
+    setAssistantMessages((prev) =>
+      prev.map((m) =>
+        m.id !== messageId
+          ? m
+          : {
+              ...m,
+              edits: m.edits?.map((e) =>
+                e.id === edit.id ? { ...e, status: 'applied' } : e
+              ),
+            }
+      )
+    );
+    scrollToPage(edit.pageId);
+    setSelection({ pageId: edit.pageId, kind: 'textBlock', itemId: edit.blockId });
+    pushToast(`Applied edit on Page ${edit.pageNumber}`, 'success');
+  };
+
+  const handleDismissAiEdit = (messageId: string, editId: string) => {
+    setAssistantMessages((prev) =>
+      prev.map((m) =>
+        m.id !== messageId
+          ? m
+          : {
+              ...m,
+              edits: m.edits?.map((e) =>
+                e.id === editId ? { ...e, status: 'dismissed' } : e
+              ),
+            }
+      )
+    );
+  };
+
+  const handleApplyAllAiEdits = (messageId: string) => {
+    const targetMsg = assistantMessages.find((m) => m.id === messageId);
+    const pending = (targetMsg?.edits || []).filter((e) => e.status === 'pending');
+    if (pending.length === 0) return;
+
+    const patchByKey = new Map<string, string>();
+    pending.forEach((e) => patchByKey.set(`${e.pageId}::${e.blockId}`, e.proposedText));
+
+    mutatePages(
+      (pages) =>
+        pages.map((p) => ({
+          ...p,
+          textBlocks: p.textBlocks.map((b) => {
+            const proposed = patchByKey.get(`${p.id}::${b.id}`);
+            if (proposed === undefined) return b;
+            return { ...b, text: proposed, isModified: true };
+          }),
+        })),
+      true
+    );
+
+    setAssistantMessages((prev) =>
+      prev.map((m) =>
+        m.id !== messageId
+          ? m
+          : {
+              ...m,
+              edits: m.edits?.map((e) =>
+                e.status === 'pending' ? { ...e, status: 'applied' } : e
+              ),
+            }
+      )
+    );
+    pushToast(`Applied ${pending.length} edits to PDF`, 'success');
+  };
+
+  const handleAddSummaryAsNote = (summaryText: string) => {
+    if (!doc || !doc.pages[0]) return;
+    const targetPage = activePage || doc.pages[0];
+    const note: NoteOverlay = {
+      id: createId('note'),
+      type: 'note',
+      x: Math.max(28, targetPage.width - 36),
+      y: 36,
+      color: '#1D4ED8',
+      author: 'Folio Assistant',
+      content: summaryText,
+      createdAt: Date.now(),
+    };
+    handleAddOverlay(targetPage.id, note);
+    setSelection({ pageId: targetPage.id, kind: 'overlay', itemId: note.id });
+    pushToast('Pinned summary as sticky note on page', 'success');
+  };
+
   // --- PAGE ORGANIZER HANDLERS ---
   const handleReorderPages = useCallback(
     (fromIdx: number, toIdx: number) => {
@@ -542,7 +961,6 @@ export default function App() {
           const nextH = p.width;
 
           let nextBlocks = p.textBlocks;
-          // Re-extract clean upright text blocks if source exists and page has no modified original blocks
           if (p.sourceId && doc.sources[p.sourceId]) {
             try {
               const extracted = await extractPageTextBlocks(
@@ -740,7 +1158,7 @@ export default function App() {
       try {
         setExporting(true);
         const filter = pageIdsSubset ? new Set(pageIdsSubset) : undefined;
-        const bytes = await exportStudioDocumentToPdf(doc, filter);
+        const bytes = await exportStudioDocumentToPdf(doc, filter, customFonts);
         const suffix = pageIdsSubset ? ` (extracted ${pageIdsSubset.length}p)` : '';
         triggerPdfDownload(bytes, `${doc.title || 'document'}${suffix}.pdf`);
         pushToast(
@@ -755,7 +1173,7 @@ export default function App() {
         setExporting(false);
       }
     },
-    [doc, pushToast]
+    [doc, customFonts, pushToast]
   );
 
   // --- FIND & REPLACE ENGINE ---
@@ -790,19 +1208,11 @@ export default function App() {
     searchMatches.length > 0 ? activeMatchIndex % searchMatches.length : 0;
   const activeSearchMatch = searchMatches[safeMatchIndex] || null;
 
-  const scrollToPage = useCallback((pageId: string) => {
-    setActivePageId(pageId);
-    const el = viewportRef.current?.querySelector(`[data-page-id="${pageId}"]`);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  }, []);
-
   useEffect(() => {
     if (activeSearchMatch) {
       scrollToPage(activeSearchMatch.pageId);
     }
-  }, [activeSearchMatch?.pageId, activeSearchMatch?.blockId]);
+  }, [activeSearchMatch?.pageId, activeSearchMatch?.blockId, scrollToPage]);
 
   const handleReplaceOne = () => {
     if (!doc || !activeSearchMatch) return;
@@ -932,7 +1342,6 @@ export default function App() {
         return;
       }
 
-      // Arrow key nudging for precision placement
       if (
         selection &&
         ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key) &&
@@ -982,17 +1391,15 @@ export default function App() {
     handleUpdateOverlay,
   ]);
 
-  // Fit-width calculator
   const handleFitWidth = () => {
     const vp = viewportRef.current;
-    const activePage = doc?.pages.find((p) => p.id === activePageId) || doc?.pages[0];
-    if (!vp || !activePage) return;
+    const pg = doc?.pages.find((p) => p.id === activePageId) || doc?.pages[0];
+    if (!vp || !pg) return;
     const avail = Math.max(320, vp.clientWidth - 96);
-    const ideal = Math.max(0.5, Math.min(2.2, Math.round((avail / activePage.width) * 100) / 100));
+    const ideal = Math.max(0.5, Math.min(2.2, Math.round((avail / pg.width) * 100) / 100));
     setZoom(ideal);
   };
 
-  // Mode switching updates sensible default active tool
   const handleModeSwitch = (nextMode: StudioMode) => {
     setMode(nextMode);
     setPendingAsset(null);
@@ -1001,14 +1408,6 @@ export default function App() {
     else if (nextMode === 'annotate') setActiveTool('highlight');
     else if (nextMode === 'insert') setActiveTool('select');
   };
-
-  const activePageIndex = useMemo(() => {
-    if (!doc) return 0;
-    const idx = doc.pages.findIndex((p) => p.id === activePageId);
-    return idx >= 0 ? idx : 0;
-  }, [doc, activePageId]);
-
-  const activePage = doc?.pages[activePageIndex] || null;
 
   return (
     <div
@@ -1057,6 +1456,13 @@ export default function App() {
         type="file"
         accept="image/png,image/jpeg,image/webp"
         onChange={handleImageFileSelect}
+        className="hidden"
+      />
+      <input
+        ref={fontInputRef}
+        type="file"
+        accept=".ttf,.otf,.woff,.woff2"
+        onChange={handleCustomFontFileChange}
         className="hidden"
       />
 
@@ -1191,7 +1597,7 @@ export default function App() {
           />
         ) : (
           <>
-            {/* LEFT RAIL */}
+            {/* LEFT STUDIO RAIL (Pages / Notes / Fonts / Files) */}
             {leftRailOpen && (
               <LeftStudioRail
                 doc={doc}
@@ -1199,6 +1605,8 @@ export default function App() {
                 activePageId={activePageId}
                 recentDocs={recentDocs}
                 noteNumbersById={noteNumbersById}
+                fontAudit={fontAudit}
+                customFonts={customFonts}
                 onChangeTab={setLeftRailTab}
                 onSelectPage={scrollToPage}
                 onReorderPages={handleReorderPages}
@@ -1225,12 +1633,13 @@ export default function App() {
                   await refreshRecentSummaries();
                   pushToast('Deleted saved draft', 'info');
                 }}
+                onUploadFontForFamily={triggerUploadFont}
+                onDeleteCustomFont={handleDeleteCustomFont}
               />
             )}
 
             {/* CENTER CONTINUOUS DOCUMENT STAGE */}
             <main className="flex-1 relative flex flex-col min-w-0 overflow-hidden bg-[#EEF0F4]">
-              {/* Contextual placement or eyedropper prompt banner */}
               {(pendingAsset || eyedropperActive) && (
                 <div className="bg-[#111827] text-white px-4 py-2 text-xs flex items-center justify-between shrink-0 z-20">
                   <span>
@@ -1254,7 +1663,6 @@ export default function App() {
                 </div>
               )}
 
-              {/* Floating Find & Replace Bar */}
               <FindReplaceBar
                 isOpen={findOpen}
                 query={findQuery}
@@ -1285,7 +1693,6 @@ export default function App() {
                 onClose={() => setFindOpen(false)}
               />
 
-              {/* Scrollable High-DPI Paper Stage */}
               <div
                 ref={viewportRef}
                 onPointerDown={(e) => {
@@ -1342,6 +1749,8 @@ export default function App() {
                           searchMatches={pageMatches}
                           activeSearchMatch={activeSearchMatch}
                           noteNumbersById={noteNumbersById}
+                          customFonts={customFonts}
+                          highlightedBlockId={highlightedBlockId}
                           onSelect={setSelection}
                           onStartEditBlock={(pId, bId) => {
                             setActivePageId(pId);
@@ -1368,29 +1777,102 @@ export default function App() {
               </div>
             </main>
 
-            {/* RIGHT FORMAT INSPECTOR */}
+            {/* RIGHT DOCK: Inspector | Assistant */}
             {rightInspectorOpen && (
-              <FormatInspector
-                doc={doc}
-                activePage={activePage}
-                selection={selection}
-                activeTool={activeTool}
-                toolDefaults={toolDefaults}
-                eyedropperActive={eyedropperActive}
-                onToggleEyedropper={() => setEyedropperActive((v) => !v)}
-                onUpdateToolDefaults={(patch) =>
-                  setToolDefaults((prev) => ({ ...prev, ...patch }))
-                }
-                onUpdateTextBlock={handleUpdateTextBlock}
-                onRevertTextBlock={handleRevertTextBlock}
-                onDuplicateTextBlock={handleDuplicateTextBlock}
-                onDeleteTextBlock={handleDeleteTextBlock}
-                onUpdateOverlay={handleUpdateOverlay}
-                onDeleteOverlay={handleDeleteOverlay}
-                onInsertBlankPage={() => handleInsertBlankPage()}
-                onTriggerMergePdf={() => mergePdfInputRef.current?.click()}
-                onExportPdf={() => handleExportPdf()}
-              />
+              <aside className="w-[304px] shrink-0 bg-white border-l border-[#E2E5EC] flex flex-col h-full overflow-hidden">
+                <div className="grid grid-cols-2 border-b border-[#E2E5EC] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setRightDockTab('inspector')}
+                    className={`h-10 text-xs font-medium flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap ${
+                      rightDockTab === 'inspector'
+                        ? 'border-[#1D4ED8] text-[#1D4ED8] bg-[#EFF6FF]/40'
+                        : 'border-transparent text-[#6B7280] hover:text-[#111827]'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>Inspector</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightDockTab('assistant')}
+                    className={`h-10 text-xs font-medium flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap ${
+                      rightDockTab === 'assistant'
+                        ? 'border-[#1D4ED8] text-[#1D4ED8] bg-[#EFF6FF]/40'
+                        : 'border-transparent text-[#6B7280] hover:text-[#111827]'
+                    }`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Assistant</span>
+                  </button>
+                </div>
+
+                {rightDockTab === 'inspector' ? (
+                  <FormatInspector
+                    doc={doc}
+                    activePage={activePage}
+                    selection={selection}
+                    activeTool={activeTool}
+                    toolDefaults={toolDefaults}
+                    eyedropperActive={eyedropperActive}
+                    customFonts={customFonts}
+                    fontAudit={fontAudit}
+                    onToggleEyedropper={() => setEyedropperActive((v) => !v)}
+                    onUpdateToolDefaults={(patch) =>
+                      setToolDefaults((prev) => ({ ...prev, ...patch }))
+                    }
+                    onUpdateTextBlock={handleUpdateTextBlock}
+                    onRevertTextBlock={handleRevertTextBlock}
+                    onDuplicateTextBlock={handleDuplicateTextBlock}
+                    onDeleteTextBlock={handleDeleteTextBlock}
+                    onUpdateOverlay={handleUpdateOverlay}
+                    onDeleteOverlay={handleDeleteOverlay}
+                    onInsertBlankPage={() => handleInsertBlankPage()}
+                    onTriggerMergePdf={() => mergePdfInputRef.current?.click()}
+                    onExportPdf={() => handleExportPdf()}
+                    onUploadFontForFamily={triggerUploadFont}
+                    onOpenFontsAudit={() => {
+                      setLeftRailOpen(true);
+                      setLeftRailTab('fonts');
+                    }}
+                  />
+                ) : (
+                  <AssistantPanel
+                    status={assistantStatus}
+                    provider={assistantProvider}
+                    selectedModel={openrouterModel}
+                    hasSelectedBlock={selection?.kind === 'textBlock'}
+                    activePageNumber={activePageIndex + 1}
+                    totalPages={doc.pages.length}
+                    messages={assistantMessages}
+                    busy={assistantBusy}
+                    error={assistantError}
+                    onChangeProvider={setAssistantProvider}
+                    onChangeModel={setOpenrouterModel}
+                    onConnectOpenRouter={handleConnectOpenRouter}
+                    onDisconnectOpenRouter={handleDisconnectOpenRouter}
+                    onRunRequest={handleRunAssistant}
+                    onApplyEdit={handleApplyAiEdit}
+                    onDismissEdit={handleDismissAiEdit}
+                    onApplyAllEdits={handleApplyAllAiEdits}
+                    onFocusEditBlock={(pageId, blockId) => {
+                      scrollToPage(pageId);
+                      setSelection({ pageId, kind: 'textBlock', itemId: blockId });
+                    }}
+                    onHoverEditBlock={setHighlightedBlockId}
+                    onCopySummary={async (text) => {
+                      try {
+                        await navigator.clipboard.writeText(text);
+                        pushToast('Copied summary to clipboard', 'success');
+                      } catch {
+                        pushToast('Could not copy to clipboard', 'warning');
+                      }
+                    }}
+                    onAddSummaryAsNote={handleAddSummaryAsNote}
+                    onClearError={() => setAssistantError(null)}
+                  />
+                )}
+              </aside>
             )}
           </>
         )}

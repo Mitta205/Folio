@@ -43,12 +43,20 @@ export interface TextStyle {
   /** 'auto' uses sampledBackgroundColor, 'transparent' draws no mask, or hex string */
   backgroundColor: string;
   sampledBackgroundColor: string;
+  /** Optional custom uploaded TTF/OTF font ID bound to this block */
+  customFontId?: string;
+  /** Explicit recognized/selected display font family name (e.g. 'Garamond', 'Roboto', 'Calibri') */
+  customFontFamily?: string;
 }
 
 export interface TextBlock {
   id: string;
   isOriginal: boolean;
   isModified: boolean;
+  /** True raw PostScript/PDF font name extracted from PDF dictionary (e.g. 'ABCDEF+Garamond-Bold') */
+  detectedPdfFont?: string;
+  /** Clean normalized font family name (e.g. 'Garamond', 'Helvetica', 'Times New Roman') */
+  detectedFontFamily?: string;
   originalText: string;
   originalRect: Rect;
   originalLineRects: Rect[];
@@ -59,6 +67,65 @@ export interface TextBlock {
   width: number;
   height: number;
   style: TextStyle;
+}
+
+export type FontResolutionStatus = 'custom' | 'standard' | 'web' | 'system' | 'missing';
+
+export interface CustomFontAsset {
+  id: string;
+  familyName: string;
+  fileName: string;
+  /** Canonical PDF font family names this uploaded TTF/OTF is bound to replace */
+  boundPdfFamilies: string[];
+  bytes: Uint8Array;
+  createdAt: number;
+}
+
+export interface FontAuditEntry {
+  canonicalFamily: string;
+  rawPdfFonts: string[];
+  fallbackCategory: PdfFontFamily;
+  blockCount: number;
+  status: FontResolutionStatus;
+  activeCssFamily: string;
+  matchedFontLabel: string;
+  installAdvice: string;
+  customFontId?: string;
+  googleFontFamily?: string;
+}
+
+export interface OpenRouterModelOption {
+  id: string;
+  label: string;
+}
+
+export interface AssistantStatusResponse {
+  openrouterConnected: boolean;
+  openrouterSource: 'oauth' | 'env' | null;
+  builtinReady: boolean;
+  callbackUrl: string;
+  openrouterModels: OpenRouterModelOption[];
+}
+
+export interface ProposedAiEdit {
+  id: string;
+  blockId: string;
+  pageId: string;
+  pageNumber: number;
+  reason: string;
+  originalText: string;
+  proposedText: string;
+  status: 'pending' | 'applied' | 'dismissed';
+}
+
+export interface AssistantMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  action?: 'summarize' | 'edit' | 'chat';
+  content: string;
+  providerLabel?: string;
+  edits?: ProposedAiEdit[];
+  createdAt: number;
 }
 
 export interface MarkupOverlay {
