@@ -35,7 +35,7 @@ import {
   TextStyle,
   ToolType,
 } from '../types/pdf';
-import { resolveFontForFamily } from '../lib/fontRegistry';
+import { ensureGoogleFontLoaded, resolveFontForFamily } from '../lib/fontRegistry';
 import { ActiveToolDefaults } from './PdfPageCanvas';
 
 interface FormatInspectorProps {
@@ -134,7 +134,12 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
 
     const activeFontFamilyName = s.customFontFamily || selectedBlock.detectedFontFamily || '';
     const fontResolution = activeFontFamilyName
-      ? resolveFontForFamily(activeFontFamilyName, s.fontFamily, customFonts)
+      ? resolveFontForFamily(
+          activeFontFamilyName,
+          s.fontFamily,
+          customFonts,
+          selectedBlock.detectedFontDescriptor
+        )
       : null;
 
     const currentSelectValue = s.customFontId
@@ -164,8 +169,11 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
             }`}
           >
             <div className="flex items-center justify-between gap-2 text-[11px]">
-              <span className="text-[#6B7280]">Detected PDF Font</span>
-              <span className="font-mono text-[10px] text-[#6B7280] truncate max-w-[130px]">
+              <span className="text-[#6B7280]">File Font</span>
+              <span
+                title={selectedBlock.detectedPdfFont || selectedBlock.detectedFontFamily}
+                className="font-mono text-[10px] text-[#6B7280] truncate max-w-[150px]"
+              >
                 {selectedBlock.detectedPdfFont || selectedBlock.detectedFontFamily}
               </span>
             </div>
@@ -180,10 +188,36 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
               <span className="truncate">{fontResolution.matchedFontLabel}</span>
             </div>
             {fontResolution.status === 'missing' && (
-              <div className="space-y-1.5 pt-0.5">
+              <div className="space-y-2 pt-0.5">
                 <p className="text-[11px] leading-relaxed text-[#92400E]">
                   {fontResolution.installAdvice}
                 </p>
+                {fontResolution.recommendedSimilar.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium text-[#78350F]">
+                      Switch block to a similar font:
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {fontResolution.recommendedSimilar.map((sim) => (
+                        <button
+                          key={sim.family}
+                          type="button"
+                          title={sim.reason}
+                          onClick={() => {
+                            ensureGoogleFontLoaded(sim.family);
+                            updateStyle({
+                              customFontId: undefined,
+                              customFontFamily: sim.family,
+                            });
+                          }}
+                          className="px-2 py-0.5 text-[10px] font-medium text-[#1E40AF] bg-white hover:bg-[#EFF6FF] border border-[#BFDBFE] rounded transition-colors"
+                        >
+                          {sim.family}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={() => onUploadFontForFamily(selectedBlock.detectedFontFamily)}
@@ -250,6 +284,25 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
                     {selectedBlock.detectedFontFamily} (Original PDF Font)
                   </option>
                 )}
+              {activeFontFamilyName &&
+                activeFontFamilyName !== selectedBlock.detectedFontFamily &&
+                !['Helvetica', 'Times Roman', 'Courier'].includes(activeFontFamilyName) &&
+                !s.customFontId && (
+                  <option value={`detected:${activeFontFamilyName}`}>
+                    {activeFontFamilyName} (Similar Web Font)
+                  </option>
+                )}
+              {fontResolution && fontResolution.recommendedSimilar.length > 0 && (
+                <optgroup label="Recommended Similar Fonts">
+                  {fontResolution.recommendedSimilar
+                    .filter((sim) => sim.family !== activeFontFamilyName)
+                    .map((sim) => (
+                      <option key={sim.family} value={`detected:${sim.family}`}>
+                        {sim.family} (Similar)
+                      </option>
+                    ))}
+                </optgroup>
+              )}
               {customFonts.length > 0 && (
                 <optgroup label="Uploaded Custom Fonts (Embedded)">
                   {customFonts.map((cf) => (

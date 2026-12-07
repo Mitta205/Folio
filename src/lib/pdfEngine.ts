@@ -1,6 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
+  PdfFontDescriptorInfo,
   PdfFontFamily,
   Rect,
   RotationAngle,
@@ -9,6 +10,11 @@ import {
   createId,
 } from '../types/pdf';
 import { parsePdfFontName } from './fontRegistry';
+import {
+  clearPdfFontInspectorCache,
+  getPageRawPdfFonts,
+  matchRawPdfFontRecord,
+} from './pdfFontInspector';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
 
@@ -46,6 +52,7 @@ export function getPdfJsDocument(
 }
 
 export function clearPdfJsCache(sourceId?: string): void {
+  clearPdfFontInspectorCache(sourceId);
   if (sourceId) {
     const existing = loadedDocCache.get(sourceId);
     if (existing) {
@@ -131,6 +138,7 @@ interface RawSpan {
   italic: boolean;
   detectedPdfFont: string;
   detectedFontFamily: string;
+  detectedFontDescriptor?: PdfFontDescriptorInfo;
 }
 
 interface ClusteredLine {
@@ -146,13 +154,76 @@ interface ClusteredLine {
   italic: boolean;
   detectedPdfFont: string;
   detectedFontFamily: string;
+  detectedFontDescriptor?: PdfFontDescriptorInfo;
   rect: Rect;
+}
+
+interface PdfJsFontObject {
+  name?: string;
+  loadedName?: string;
+  bold?: boolean;
+  italic?: boolean;
+  black?: boolean;
+  isMonospace?: boolean;
+  isSerifFont?: boolean;
+}
+
+async function resolvePdfJsFontObject(
+  page: pdfjsLib.PDFPageProxy,
+  resourceName: string
+): Promise<PdfJsFontObject | null> {
+  const tryPool = (
+    pool: { has: (id: string) => boolean; get: (id: string, cb?: (obj: unknown) => void) => unknown } | undefined
+  ): Promise<PdfJsFontObject | null> => {
+    if (!pool) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val: unknown) => {
+        if (settled) return;
+        settled = true;
+        resolve(val && typeof val === 'object' ? (val as PdfJsFontObject) : null);
+      };
+      const timer = window.setTimeout(() => done(null), 180);
+      try {
+        if (pool.has(resourceName)) {
+          const immediate = pool.get(resourceName);
+          window.clearTimeout(timer);
+          done(immediate);
+          return;
+        }
+        pool.get(resourceName, (obj: unknown) => {
+          window.clearTimeout(timer);
+          done(obj);
+        });
+      } catch {
+        window.clearTimeout(timer);
+        done(null);
+      }
+    });
+  };
+
+  const fromCommon = await tryPool(
+    page.commonObjs as unknown as {
+      has: (id: string) => boolean;
+      get: (id: string, cb?: (obj: unknown) => void) => unknown;
+    }
+  );
+  if (fromCommon && (fromCommon.name || fromCommon.loadedName)) return fromCommon;
+
+  const fromPage = await tryPool(
+    page.objs as unknown as {
+      has: (id: string) => boolean;
+      get: (id: string, cb?: (obj: unknown) => void) => unknown;
+    }
+  );
+  return fromPage || fromCommon;
 }
 
 /**
  * Extracts raw PDF text runs and intelligently reconstructs Acrobat-style
  * editable paragraph/heading/cell text blocks with accurate geometry and metrics,
- * including true PostScript font name recognition from the PDF font table.
+ * combining PDF.js font objects with direct PDF binary /Resources/Font & TrueType
+ * name-table inspection so the real font name inside the file is always discovered.
  */
 export async function extractPageTextBlocks(
   sourceId: string,
@@ -165,36 +236,74 @@ export async function extractPageTextBlocks(
   const effectiveRotation = ((page.rotate || 0) + rotation) % 360;
   const viewport = page.getViewport({ scale: 1, rotation: effectiveRotation });
 
-  // Populate page.commonObjs font dictionary so we can read real PostScript font names
-  try {
-    await page.getOperatorList();
-  } catch {
-    // Fallback to textContent styles if operator list fails
-  }
+  // Inspect raw PDF /Resources/Font + embedded TrueType name tables in parallel with PDF.js operator list
+  const [rawPageFonts] = await Promise.all([
+    getPageRawPdfFonts(sourceId, bytes, pageNumber),
+    page.getOperatorList().catch(() => null),
+  ]);
 
   const textContent = await page.getTextContent();
 
   const rawSpans: RawSpan[] = [];
   const styles = (textContent.styles || {}) as Record<string, { fontFamily?: string }>;
-  const resolvedFontNameCache = new Map<string, string>();
 
-  const getTrueFontName = (resourceName: string): string => {
-    const cached = resolvedFontNameCache.get(resourceName);
-    if (cached) return cached;
-    let resolved = resourceName;
-    try {
-      if (page.commonObjs && page.commonObjs.has(resourceName)) {
-        const obj = page.commonObjs.get(resourceName) as { name?: string } | undefined;
-        if (obj && typeof obj.name === 'string' && obj.name.trim()) {
-          resolved = obj.name.trim();
-        }
-      }
-    } catch {
-      // Keep resourceName fallback
+  // Pre-resolve every unique font resource referenced by text items asynchronously
+  const uniqueFontKeys = new Set<string>();
+  for (const item of textContent.items) {
+    if ('str' in item && item.fontName) {
+      uniqueFontKeys.add(item.fontName);
     }
-    resolvedFontNameCache.set(resourceName, resolved);
-    return resolved;
-  };
+  }
+
+  const resolvedFontMeta = new Map<
+    string,
+    {
+      rawPdfFont: string;
+      preferredFamily?: string;
+      descriptor?: PdfFontDescriptorInfo;
+      jsBold?: boolean;
+      jsItalic?: boolean;
+    }
+  >();
+
+  await Promise.all(
+    Array.from(uniqueFontKeys).map(async (resourceName) => {
+      const jsObj = await resolvePdfJsFontObject(page, resourceName);
+      const jsName = typeof jsObj?.name === 'string' ? jsObj.name.trim() : '';
+      const styleFamily = styles[resourceName]?.fontFamily || '';
+
+      const matchedRaw = matchRawPdfFontRecord(jsName, resourceName, rawPageFonts, {
+        isSerif: jsObj?.isSerifFont || styleFamily === 'serif',
+        isMonospace: jsObj?.isMonospace || styleFamily === 'monospace',
+      });
+
+      const mergedDescriptor: PdfFontDescriptorInfo | undefined =
+        matchedRaw?.descriptor || jsObj
+          ? {
+              ...(matchedRaw?.descriptor || {}),
+              isSerif: matchedRaw?.descriptor.isSerif ?? jsObj?.isSerifFont,
+              isMonospace: matchedRaw?.descriptor.isMonospace ?? jsObj?.isMonospace,
+              isItalic: matchedRaw?.descriptor.isItalic ?? jsObj?.italic,
+            }
+          : undefined;
+
+      const authenticRawFont =
+        matchedRaw?.truePostScriptName ||
+        matchedRaw?.baseFont ||
+        jsName ||
+        resourceName;
+
+      const preferredFamily = matchedRaw?.trueFamilyName || matchedRaw?.descriptor.descriptorFamily;
+
+      resolvedFontMeta.set(resourceName, {
+        rawPdfFont: authenticRawFont,
+        preferredFamily,
+        descriptor: mergedDescriptor,
+        jsBold: Boolean(jsObj?.bold || jsObj?.black),
+        jsItalic: Boolean(jsObj?.italic),
+      });
+    })
+  );
 
   for (const item of textContent.items) {
     if (!('str' in item)) continue;
@@ -209,8 +318,13 @@ export async function extractPageTextBlocks(
     const topY = baselineY - fontSize * 0.88;
     const height = fontSize * 1.18;
 
-    const realPdfFontName = getTrueFontName(item.fontName);
-    const parsedFont = parsePdfFontName(realPdfFontName, styles[item.fontName]?.fontFamily);
+    const meta = resolvedFontMeta.get(item.fontName);
+    const parsedFont = parsePdfFontName(
+      meta?.rawPdfFont || item.fontName,
+      styles[item.fontName]?.fontFamily,
+      meta?.descriptor,
+      meta?.preferredFamily
+    );
 
     rawSpans.push({
       str,
@@ -221,10 +335,11 @@ export async function extractPageTextBlocks(
       height,
       fontSize,
       fontFamily: parsedFont.fallbackCategory,
-      bold: parsedFont.bold,
-      italic: parsedFont.italic,
+      bold: parsedFont.bold || Boolean(meta?.jsBold),
+      italic: parsedFont.italic || Boolean(meta?.jsItalic),
       detectedPdfFont: parsedFont.rawName,
       detectedFontFamily: parsedFont.canonicalFamily,
+      detectedFontDescriptor: meta?.descriptor,
     });
   }
 
@@ -283,6 +398,7 @@ export async function extractPageTextBlocks(
       italic: span.italic,
       detectedPdfFont: span.detectedPdfFont,
       detectedFontFamily: span.detectedFontFamily,
+      detectedFontDescriptor: span.detectedFontDescriptor,
       rect: { x: span.x, y: span.y, width: span.width, height: span.height },
     });
   }
@@ -400,6 +516,7 @@ export async function extractPageTextBlocks(
       isModified: false,
       detectedPdfFont: first.detectedPdfFont,
       detectedFontFamily: first.detectedFontFamily,
+      detectedFontDescriptor: first.detectedFontDescriptor,
       originalText: combinedText,
       originalRect: { ...rect },
       originalLineRects: group.map((l) => ({

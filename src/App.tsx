@@ -27,6 +27,7 @@ import {
 } from './lib/pdfEngine';
 import {
   buildDocumentFontAudit,
+  ensureGoogleFontLoaded,
   registerCustomFontInBrowser,
 } from './lib/fontRegistry';
 import { SAMPLE_PDF_CATALOG, generateSamplePdfBytes } from './lib/samplePdfs';
@@ -63,6 +64,7 @@ function clonePages(pages: PageDescriptor[]): PageDescriptor[] {
     ...p,
     textBlocks: p.textBlocks.map((b) => ({
       ...b,
+      detectedFontDescriptor: b.detectedFontDescriptor ? { ...b.detectedFontDescriptor } : undefined,
       originalRect: { ...b.originalRect },
       originalLineRects: b.originalLineRects.map((r) => ({ ...r })),
       originalStyle: { ...b.originalStyle },
@@ -109,7 +111,7 @@ export default function App() {
   const [openrouterSessionToken, setOpenrouterSessionToken] = useState<string | null>(null);
   const [assistantStatus, setAssistantStatus] = useState<AssistantStatusResponse | null>(null);
   const [assistantProvider, setAssistantProvider] = useState<'openrouter' | 'builtin'>('builtin');
-  const [openrouterModel, setOpenrouterModel] = useState('openai/gpt-4o-mini');
+  const [openrouterModel, setOpenrouterModel] = useState('deepseek/deepseek-v4.1-flash');
   const [assistantMessages, setAssistantMessages] = useState<AssistantMessage[]>([]);
   const [assistantBusy, setAssistantBusy] = useState(false);
   const [assistantError, setAssistantError] = useState<string | null>(null);
@@ -171,11 +173,9 @@ export default function App() {
         if (!res.ok) return;
         const data = (await res.json()) as AssistantStatusResponse;
         setAssistantStatus(data);
-        if (data.openrouterModels?.length > 0) {
+        if (data.recommendedModels?.length > 0) {
           setOpenrouterModel((curr) =>
-            data.openrouterModels.some((m) => m.id === curr)
-              ? curr
-              : data.openrouterModels[0].id
+            curr && curr.includes('/') ? curr : data.recommendedModels[0].id
           );
         }
       } catch {
@@ -695,6 +695,35 @@ export default function App() {
       setSelection(null);
     },
     [mutatePages]
+  );
+
+  const handleApplySimilarFont = useCallback(
+    (targetPdfFamily: string, similarGoogleFamily: string) => {
+      ensureGoogleFontLoaded(similarGoogleFamily);
+      const targetLower = targetPdfFamily.toLowerCase();
+      mutatePages(
+        (pages) =>
+          pages.map((p) => ({
+            ...p,
+            textBlocks: p.textBlocks.map((b) => {
+              const blockFam = (b.style.customFontFamily || b.detectedFontFamily || '').toLowerCase();
+              if (blockFam !== targetLower) return b;
+              return {
+                ...b,
+                isModified: true,
+                style: {
+                  ...b.style,
+                  customFontId: undefined,
+                  customFontFamily: similarGoogleFamily,
+                },
+              };
+            }),
+          })),
+        true
+      );
+      pushToast(`Applied similar font ${similarGoogleFamily} for ${targetPdfFamily}`, 'success');
+    },
+    [mutatePages, pushToast]
   );
 
   // --- ASSISTANT RUN & DIFF APPLICATION ---
@@ -1634,6 +1663,7 @@ export default function App() {
                   pushToast('Deleted saved draft', 'info');
                 }}
                 onUploadFontForFamily={triggerUploadFont}
+                onApplySimilarFont={handleApplySimilarFont}
                 onDeleteCustomFont={handleDeleteCustomFont}
               />
             )}

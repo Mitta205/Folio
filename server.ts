@@ -11,15 +11,238 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const OPENROUTER_MODELS = [
-  { id: 'openai/gpt-4o-mini', label: 'GPT-4o mini (OpenAI)' },
-  { id: 'openai/gpt-4o', label: 'GPT-4o (OpenAI)' },
-  { id: 'anthropic/claude-3.5-sonnet', label: 'Claude 3.5 Sonnet' },
-  { id: 'google/gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
-  { id: 'meta-llama/llama-3.3-70b-instruct', label: 'Llama 3.3 70B' },
-] as const;
+interface ServerOpenRouterModel {
+  id: string;
+  label: string;
+  provider: string;
+  badge?: string;
+  recommended?: boolean;
+  contextLength?: number;
+  promptPricePerMillion?: number;
+}
 
-const ALLOWED_OPENROUTER_MODEL_IDS = new Set<string>(OPENROUTER_MODELS.map((m) => m.id));
+const CURATED_RECOMMENDED_MODELS: ServerOpenRouterModel[] = [
+  {
+    id: 'deepseek/deepseek-v4.1-flash',
+    label: 'DeepSeek V4.1 Flash',
+    provider: 'DeepSeek',
+    badge: 'Most Used',
+    recommended: true,
+  },
+  {
+    id: 'anthropic/claude-sonnet-5.5',
+    label: 'Claude Sonnet 5.5',
+    provider: 'Anthropic',
+    badge: 'Top Editor',
+    recommended: true,
+  },
+  {
+    id: 'openai/gpt-6.2-sol',
+    label: 'GPT-6.2 Sol',
+    provider: 'OpenAI',
+    badge: 'Popular',
+    recommended: true,
+  },
+  {
+    id: 'google/gemini-3.8-flash',
+    label: 'Gemini 3.8 Flash',
+    provider: 'Google',
+    badge: 'Long PDFs',
+    recommended: true,
+  },
+  {
+    id: 'qwen/qwen3.8-max-prime',
+    label: 'Qwen3.8 Max Prime',
+    provider: 'Qwen',
+    badge: 'Multilingual',
+    recommended: true,
+  },
+  {
+    id: 'anthropic/claude-opus-5.5',
+    label: 'Claude Opus 5.5',
+    provider: 'Anthropic',
+    badge: 'Reasoning',
+    recommended: true,
+  },
+  {
+    id: 'openai/gpt-6.2-astra',
+    label: 'GPT-6.2 Astra',
+    provider: 'OpenAI',
+    badge: 'Flagship',
+    recommended: true,
+  },
+  {
+    id: 'deepseek/deepseek-v4-pro-0813',
+    label: 'DeepSeek V4 Pro',
+    provider: 'DeepSeek',
+    badge: 'Complex Edits',
+    recommended: true,
+  },
+  {
+    id: 'anthropic/claude-haiku-5.5',
+    label: 'Claude Haiku 5.5',
+    provider: 'Anthropic',
+    badge: 'Ultra-Fast',
+    recommended: true,
+  },
+  {
+    id: 'qwen/qwen3.8-flash',
+    label: 'Qwen3.8 Flash',
+    provider: 'Qwen',
+    badge: 'Low Cost',
+    recommended: true,
+  },
+  {
+    id: 'openrouter/auto',
+    label: 'OpenRouter Auto',
+    provider: 'OpenRouter',
+    badge: 'Auto Router',
+    recommended: true,
+  },
+];
+
+const DEFAULT_OPENROUTER_MODEL = CURATED_RECOMMENDED_MODELS[0].id;
+const OPENROUTER_MODEL_ID_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._:-]{0,127}$/i;
+const MODEL_CATALOG_TTL_MS = 30 * 60 * 1000;
+
+let openRouterCatalogCache: {
+  fetchedAt: number;
+  recommended: ServerOpenRouterModel[];
+  all: ServerOpenRouterModel[];
+} | null = null;
+
+function formatProviderName(slug: string): string {
+  const prefix = slug.split('/')[0] || '';
+  const map: Record<string, string> = {
+    deepseek: 'DeepSeek',
+    anthropic: 'Anthropic',
+    openai: 'OpenAI',
+    google: 'Google',
+    qwen: 'Qwen',
+    'meta-llama': 'Meta',
+    mistralai: 'Mistral',
+    'x-ai': 'xAI',
+    openrouter: 'OpenRouter',
+    cohere: 'Cohere',
+    perplexity: 'Perplexity',
+    moonshotai: 'Moonshot',
+    'z-ai': 'Z.ai',
+    minimax: 'MiniMax',
+  };
+  if (map[prefix]) return map[prefix];
+  return prefix
+    .split('-')
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
+    .join(' ');
+}
+
+function cleanModelDisplayName(rawName: string, provider: string): string {
+  const cleaned = rawName.replace(new RegExp(`^${provider}\\s*:\\s*`, 'i'), '').trim();
+  const colonIdx = cleaned.indexOf(': ');
+  if (colonIdx > 0 && colonIdx < 24) {
+    return cleaned.slice(colonIdx + 2).trim();
+  }
+  return cleaned || rawName;
+}
+
+async function getOpenRouterCatalog(): Promise<{
+  recommended: ServerOpenRouterModel[];
+  all: ServerOpenRouterModel[];
+}> {
+  const now = Date.now();
+  if (openRouterCatalogCache && now - openRouterCatalogCache.fetchedAt < MODEL_CATALOG_TTL_MS) {
+    return {
+      recommended: openRouterCatalogCache.recommended,
+      all: openRouterCatalogCache.all,
+    };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch('https://openrouter.ai/api/v1/models', {
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = (await res.json()) as {
+      data?: Array<{
+        id?: string;
+        name?: string;
+        context_length?: number;
+        pricing?: { prompt?: string };
+      }>;
+    };
+
+    const liveById = new Map<string, ServerOpenRouterModel>();
+    const liveList: ServerOpenRouterModel[] = [];
+
+    for (const item of json.data || []) {
+      if (!item?.id || typeof item.id !== 'string') continue;
+      const id = item.id.trim();
+      if (!OPENROUTER_MODEL_ID_REGEX.test(id)) continue;
+      // Exclude duplicate routing suffixes like :batch, :tee, :nitro, :floor, :extended
+      if (/:(batch|tee|nitro|floor|extended)$/i.test(id)) continue;
+
+      const provider = formatProviderName(id);
+      const label = cleanModelDisplayName(item.name || id, provider);
+      const promptFloat = item.pricing?.prompt ? Number(item.pricing.prompt) : NaN;
+      const promptPricePerMillion =
+        Number.isFinite(promptFloat) && promptFloat >= 0
+          ? Math.round(promptFloat * 1_000_000 * 1000) / 1000
+          : undefined;
+
+      const entry: ServerOpenRouterModel = {
+        id,
+        label,
+        provider,
+        contextLength: typeof item.context_length === 'number' ? item.context_length : undefined,
+        promptPricePerMillion,
+      };
+      liveById.set(id, entry);
+      liveList.push(entry);
+    }
+
+    const recommended: ServerOpenRouterModel[] = [];
+    const recommendedIds = new Set<string>();
+
+    for (const curated of CURATED_RECOMMENDED_MODELS) {
+      const live = liveById.get(curated.id);
+      if (live) {
+        recommended.push({
+          ...live,
+          label: curated.label,
+          badge: curated.badge,
+          recommended: true,
+        });
+        recommendedIds.add(curated.id);
+      } else if (curated.id === 'openrouter/auto') {
+        recommended.push(curated);
+        recommendedIds.add(curated.id);
+      }
+    }
+
+    // If OpenRouter renamed some curated IDs in the future, always keep at least curated fallback
+    const finalRecommended = recommended.length > 0 ? recommended : CURATED_RECOMMENDED_MODELS;
+    const rest = liveList.filter((m) => !recommendedIds.has(m.id));
+    const all = [...finalRecommended, ...rest];
+
+    openRouterCatalogCache = { fetchedAt: now, recommended: finalRecommended, all };
+    return { recommended: finalRecommended, all };
+  } catch {
+    if (openRouterCatalogCache) {
+      return {
+        recommended: openRouterCatalogCache.recommended,
+        all: openRouterCatalogCache.all,
+      };
+    }
+    return {
+      recommended: CURATED_RECOMMENDED_MODELS,
+      all: CURATED_RECOMMENDED_MODELS,
+    };
+  }
+}
 
 // Short-lived PKCE verifier store (10 minute TTL)
 const pkceStore = new Map<string, { verifier: string; createdAt: number }>();
@@ -176,17 +399,19 @@ async function startServer() {
   app.use(express.json({ limit: '4mb' }));
 
   // --- Assistant Connection Status ---
-  app.get('/api/assistant/status', (req: Request, res: Response) => {
+  app.get('/api/assistant/status', async (req: Request, res: Response) => {
     const orAuth = resolveOpenRouterKey(req);
     const geminiReady = Boolean(getConfiguredGeminiKey());
     const baseUrl = getBaseAppUrl(req);
+    const catalog = await getOpenRouterCatalog();
 
     res.json({
       openrouterConnected: Boolean(orAuth),
       openrouterSource: orAuth?.source || null,
       builtinReady: geminiReady,
       callbackUrl: `${baseUrl}/auth/openrouter/callback`,
-      openrouterModels: OPENROUTER_MODELS,
+      recommendedModels: catalog.recommended,
+      openrouterModels: catalog.all,
     });
   });
 
@@ -422,10 +647,11 @@ Never invent blockIds that were not provided in the context. Only include blocks
           return;
         }
 
+        const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
         const chosenModel =
-          body.model && ALLOWED_OPENROUTER_MODEL_IDS.has(body.model)
-            ? body.model
-            : OPENROUTER_MODELS[0].id;
+          requestedModel && OPENROUTER_MODEL_ID_REGEX.test(requestedModel)
+            ? requestedModel
+            : DEFAULT_OPENROUTER_MODEL;
 
         const orPayload: Record<string, unknown> = {
           model: chosenModel,

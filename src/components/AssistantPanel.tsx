@@ -1,14 +1,17 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
   CheckCheck,
+  ChevronDown,
   Copy,
   ExternalLink,
   FileText,
   Loader2,
   MessageSquarePlus,
+  Search,
   Send,
+  Sparkles,
   Unlink,
   Wand2,
   X,
@@ -16,6 +19,7 @@ import {
 import {
   AssistantMessage,
   AssistantStatusResponse,
+  OpenRouterModelOption,
   ProposedAiEdit,
 } from '../types/pdf';
 
@@ -48,6 +52,20 @@ interface AssistantPanelProps {
   onClearError: () => void;
 }
 
+function formatContextShort(ctx?: number): string | null {
+  if (!ctx || ctx <= 0) return null;
+  if (ctx >= 1_000_000) return `${Math.round((ctx / 1_000_000) * 10) / 10}M ctx`;
+  return `${Math.round(ctx / 1000)}K ctx`;
+}
+
+function formatPromptPrice(pricePerMillion?: number): string | null {
+  if (pricePerMillion === undefined || Number.isNaN(pricePerMillion)) return null;
+  if (pricePerMillion === 0) return 'Free';
+  if (pricePerMillion < 0.01) return '<$0.01/M';
+  if (pricePerMillion < 1) return `$${pricePerMillion.toFixed(2)}/M`;
+  return `$${pricePerMillion.toFixed(pricePerMillion >= 10 ? 0 : 1)}/M`;
+}
+
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({
   status,
   provider,
@@ -77,7 +95,11 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
   );
   const [prompt, setPrompt] = useState('');
   const [composerAction, setComposerAction] = useState<'edit' | 'summarize'>('edit');
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [modelQuery, setModelQuery] = useState('');
   const bottomRef = useRef<HTMLDivElement>(null);
+  const pickerRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!hasSelectedBlock && scope === 'selected') {
@@ -88,6 +110,18 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, busy]);
+
+  useEffect(() => {
+    if (!modelPickerOpen) return;
+    searchInputRef.current?.focus();
+    const onPointerDown = (e: MouseEvent) => {
+      if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
+        setModelPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [modelPickerOpen]);
 
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -101,8 +135,50 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
     });
   };
 
-  const openrouterModels = status?.openrouterModels || [];
+  const allOpenRouterModels = status?.openrouterModels || [];
+  const recommendedModels = useMemo<OpenRouterModelOption[]>(() => {
+    if (status?.recommendedModels && status.recommendedModels.length > 0) {
+      return status.recommendedModels;
+    }
+    return allOpenRouterModels.filter((m) => m.recommended);
+  }, [status?.recommendedModels, allOpenRouterModels]);
+
+  const activeModelMeta = useMemo(() => {
+    return (
+      allOpenRouterModels.find((m) => m.id === selectedModel) ||
+      recommendedModels.find((m) => m.id === selectedModel) || {
+        id: selectedModel,
+        label: selectedModel.split('/')[1] || selectedModel,
+        provider: selectedModel.split('/')[0] || 'OpenRouter',
+      }
+    );
+  }, [allOpenRouterModels, recommendedModels, selectedModel]);
+
+  const filteredModels = useMemo(() => {
+    const q = modelQuery.trim().toLowerCase();
+    if (!q) return allOpenRouterModels.slice(0, 60);
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return allOpenRouterModels
+      .filter((m) => {
+        const hay = `${m.id} ${m.label} ${m.provider || ''} ${m.badge || ''}`.toLowerCase();
+        return tokens.every((t) => hay.includes(t));
+      })
+      .slice(0, 60);
+  }, [allOpenRouterModels, modelQuery]);
+
+  const canUseTypedCustomSlug = useMemo(() => {
+    const trimmed = modelQuery.trim();
+    if (!/^[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._:-]{0,127}$/i.test(trimmed)) return false;
+    return !allOpenRouterModels.some((m) => m.id.toLowerCase() === trimmed.toLowerCase());
+  }, [modelQuery, allOpenRouterModels]);
+
   const openrouterConnected = Boolean(status?.openrouterConnected);
+
+  const selectModel = (modelId: string) => {
+    onChangeModel(modelId);
+    setModelPickerOpen(false);
+    setModelQuery('');
+  };
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-white">
@@ -151,23 +227,175 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
                   </button>
                 )}
               </div>
-              <select
-                value={selectedModel}
-                onChange={(e) => onChangeModel(e.target.value)}
-                aria-label="Select OpenRouter model"
-                className="w-full h-8 px-2.5 text-xs bg-[#F8F9FB] border border-[#E2E5EC] rounded-md text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
-              >
-                {openrouterModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
+
+              {/* Searchable Live OpenRouter Model Picker */}
+              <div ref={pickerRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setModelPickerOpen((o) => !o)}
+                  aria-label="Select OpenRouter model"
+                  className="w-full px-2.5 py-1.5 text-left bg-[#F8F9FB] hover:bg-[#F1F5F9] border border-[#E2E5EC] focus:border-[#1D4ED8] rounded-md transition-colors flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-[#111827] truncate">
+                      {activeModelMeta.label}
+                    </div>
+                    <div className="text-[10px] font-mono text-[#6B7280] truncate">
+                      {activeModelMeta.id}
+                    </div>
+                  </div>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-[#6B7280] shrink-0 transition-transform ${
+                      modelPickerOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {modelPickerOpen && (
+                  <div className="absolute left-0 right-0 top-full mt-1 z-40 bg-white border border-[#D4DAE4] rounded-lg shadow-lg overflow-hidden flex flex-col max-h-[320px]">
+                    <div className="p-2 border-b border-[#E2E5EC] bg-[#F8F9FB]">
+                      <div className="relative flex items-center">
+                        <Search className="w-3.5 h-3.5 text-[#9CA3AF] absolute left-2 pointer-events-none" />
+                        <input
+                          ref={searchInputRef}
+                          type="text"
+                          value={modelQuery}
+                          onChange={(e) => setModelQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              setModelPickerOpen(false);
+                            } else if (e.key === 'Enter' && canUseTypedCustomSlug) {
+                              e.preventDefault();
+                              selectModel(modelQuery.trim());
+                            } else if (e.key === 'Enter' && filteredModels.length > 0) {
+                              e.preventDefault();
+                              selectModel(filteredModels[0].id);
+                            }
+                          }}
+                          placeholder={`Search ${allOpenRouterModels.length || ''} models (e.g. deepseek, claude)...`}
+                          className="w-full h-7 pl-7 pr-6 text-xs bg-white border border-[#E2E5EC] rounded focus:outline-none focus:border-[#1D4ED8] text-[#111827]"
+                        />
+                        {modelQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setModelQuery('')}
+                            className="absolute right-1.5 text-[#9CA3AF] hover:text-[#4B5563]"
+                            aria-label="Clear model search"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="overflow-y-auto studio-scroll divide-y divide-[#F1F5F9]">
+                      {!modelQuery.trim() && recommendedModels.length > 0 && (
+                        <div className="py-1">
+                          <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-[#6B7280] flex items-center gap-1">
+                            <Sparkles className="w-3 h-3 text-[#1D4ED8]" />
+                            Most Used on OpenRouter
+                          </div>
+                          {recommendedModels.map((m) => {
+                            const isSelected = m.id === selectedModel;
+                            const price = formatPromptPrice(m.promptPricePerMillion);
+                            const ctx = formatContextShort(m.contextLength);
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => selectModel(m.id)}
+                                className={`w-full px-2.5 py-1.5 text-left hover:bg-[#F8F9FB] transition-colors flex items-start justify-between gap-2 ${
+                                  isSelected ? 'bg-[#EFF6FF]' : ''
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="text-xs font-medium text-[#111827] truncate flex items-center gap-1.5">
+                                    <span className="truncate">{m.label}</span>
+                                    {m.badge && (
+                                      <span className="text-[10px] font-normal text-[#1D4ED8] shrink-0">
+                                        · {m.badge}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10px] font-mono text-[#6B7280] truncate">
+                                    {m.id}
+                                    {price || ctx
+                                      ? ` · ${[price, ctx].filter(Boolean).join(' · ')}`
+                                      : ''}
+                                  </div>
+                                </div>
+                                {isSelected && (
+                                  <Check className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0 mt-0.5" />
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className="py-1">
+                        <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-[#6B7280]">
+                          {modelQuery.trim()
+                            ? `Matching Models (${filteredModels.length})`
+                            : `All Live Models (${allOpenRouterModels.length})`}
+                        </div>
+                        {canUseTypedCustomSlug && (
+                          <button
+                            type="button"
+                            onClick={() => selectModel(modelQuery.trim())}
+                            className="w-full px-2.5 py-1.5 text-left hover:bg-[#EFF6FF] text-xs text-[#1D4ED8] font-medium"
+                          >
+                            Use custom slug: <span className="font-mono">{modelQuery.trim()}</span>
+                          </button>
+                        )}
+                        {filteredModels
+                          .filter((m) => modelQuery.trim() || !m.recommended)
+                          .map((m) => {
+                            const isSelected = m.id === selectedModel;
+                            const price = formatPromptPrice(m.promptPricePerMillion);
+                            const ctx = formatContextShort(m.contextLength);
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => selectModel(m.id)}
+                                className={`w-full px-2.5 py-1.5 text-left hover:bg-[#F8F9FB] transition-colors flex items-start justify-between gap-2 ${
+                                  isSelected ? 'bg-[#EFF6FF]' : ''
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="text-xs font-medium text-[#111827] truncate">
+                                    {m.label}
+                                  </div>
+                                  <div className="text-[10px] font-mono text-[#6B7280] truncate">
+                                    {m.id}
+                                    {price || ctx
+                                      ? ` · ${[price, ctx].filter(Boolean).join(' · ')}`
+                                      : ''}
+                                  </div>
+                                </div>
+                                {isSelected && (
+                                  <Check className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0 mt-0.5" />
+                                )}
+                              </button>
+                            );
+                          })}
+                        {filteredModels.length === 0 && !canUseTypedCustomSlug && (
+                          <div className="px-3 py-4 text-center text-[11px] text-[#6B7280]">
+                            No models matched. You can also type any full OpenRouter slug like{' '}
+                            <span className="font-mono">deepseek/deepseek-v4.1-flash</span>.
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           ) : (
             <div className="space-y-2 bg-[#F8F9FB] border border-[#E2E5EC] rounded-lg p-2.5">
               <p className="text-[11px] leading-relaxed text-[#4B5563]">
-                Connect your OpenRouter account via OAuth popup to edit and summarize with GPT-4o, Claude, and more.
+                Connect your OpenRouter account via OAuth popup to choose from DeepSeek V4.1 Flash, Claude Sonnet 5.5, GPT-6.2, Gemini 3.8, and {allOpenRouterModels.length > 20 ? `${allOpenRouterModels.length}+` : 'hundreds of'} live models.
               </p>
               <button
                 type="button"

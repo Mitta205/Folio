@@ -49,6 +49,18 @@ export interface TextStyle {
   customFontFamily?: string;
 }
 
+export interface PdfFontDescriptorInfo {
+  isSerif?: boolean;
+  isMonospace?: boolean;
+  isScript?: boolean;
+  isSymbolic?: boolean;
+  isItalic?: boolean;
+  isEmbedded?: boolean;
+  fontWeight?: number;
+  stemV?: number;
+  descriptorFamily?: string;
+}
+
 export interface TextBlock {
   id: string;
   isOriginal: boolean;
@@ -57,6 +69,8 @@ export interface TextBlock {
   detectedPdfFont?: string;
   /** Clean normalized font family name (e.g. 'Garamond', 'Helvetica', 'Times New Roman') */
   detectedFontFamily?: string;
+  /** Font descriptor traits parsed directly from the PDF binary (/FontDescriptor & OpenType name table) */
+  detectedFontDescriptor?: PdfFontDescriptorInfo;
   originalText: string;
   originalRect: Rect;
   originalLineRects: Rect[];
@@ -81,6 +95,11 @@ export interface CustomFontAsset {
   createdAt: number;
 }
 
+export interface SimilarFontSuggestion {
+  family: string;
+  reason: string;
+}
+
 export interface FontAuditEntry {
   canonicalFamily: string;
   rawPdfFonts: string[];
@@ -90,6 +109,8 @@ export interface FontAuditEntry {
   activeCssFamily: string;
   matchedFontLabel: string;
   installAdvice: string;
+  isEmbeddedInPdf?: boolean;
+  recommendedSimilar: SimilarFontSuggestion[];
   customFontId?: string;
   googleFontFamily?: string;
 }
@@ -97,6 +118,11 @@ export interface FontAuditEntry {
 export interface OpenRouterModelOption {
   id: string;
   label: string;
+  provider?: string;
+  badge?: string;
+  recommended?: boolean;
+  contextLength?: number;
+  promptPricePerMillion?: number;
 }
 
 export interface AssistantStatusResponse {
@@ -104,6 +130,7 @@ export interface AssistantStatusResponse {
   openrouterSource: 'oauth' | 'env' | null;
   builtinReady: boolean;
   callbackUrl: string;
+  recommendedModels: OpenRouterModelOption[];
   openrouterModels: OpenRouterModelOption[];
 }
 

@@ -50,6 +50,7 @@ interface LeftStudioRailProps {
   onLoadSavedDoc: (docId: string) => void;
   onDeleteSavedDoc: (docId: string) => void;
   onUploadFontForFamily: (targetPdfFamily?: string) => void;
+  onApplySimilarFont: (targetPdfFamily: string, similarGoogleFamily: string) => void;
   onDeleteCustomFont: (fontId: string) => void;
 }
 
@@ -75,6 +76,7 @@ export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
   onLoadSavedDoc,
   onDeleteSavedDoc,
   onUploadFontForFamily,
+  onApplySimilarFont,
   onDeleteCustomFont,
 }) => {
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -323,6 +325,7 @@ export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
                             {entry.rawPdfFonts.length > 1
                               ? ` +${entry.rawPdfFonts.length - 1}`
                               : ''}
+                            {entry.isEmbeddedInPdf ? ' · Embedded' : ''}
                           </div>
                         )}
                       </div>
@@ -355,6 +358,27 @@ export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
                     <p className="text-[11px] leading-relaxed text-[#4B5563]">
                       {entry.installAdvice}
                     </p>
+
+                    {isMissing && entry.recommendedSimilar.length > 0 && (
+                      <div className="pt-1 space-y-1">
+                        <div className="text-[10px] font-medium text-[#6B7280]">
+                          Recommended Similar Fonts
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {entry.recommendedSimilar.map((sim) => (
+                            <button
+                              key={sim.family}
+                              type="button"
+                              title={sim.reason}
+                              onClick={() => onApplySimilarFont(entry.canonicalFamily, sim.family)}
+                              className="px-2 py-0.5 text-[10px] font-medium text-[#1E40AF] bg-white hover:bg-[#EFF6FF] border border-[#BFDBFE] rounded transition-colors"
+                            >
+                              Use {sim.family}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     {entry.status !== 'standard' && (
                       <button
