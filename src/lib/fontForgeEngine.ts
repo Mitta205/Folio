@@ -112,6 +112,31 @@ export const TARGET_CHARSET: string[] = [
 
 const TARGET_CHAR_SET = new Set<string>(TARGET_CHARSET);
 
+const EXTRA_TYPOGRAPHIC_CODES = new Set<number>([
+  0x20ac, // €
+  0x2013, // –
+  0x2014, // —
+  0x2018, // ‘
+  0x2019, // ’
+  0x201c, // “
+  0x201d, // ”
+  0x2022, // •
+  0x2026, // …
+]);
+
+/**
+ * Returns true if a single character is either in TARGET_CHARSET (core ASCII)
+ * or is a printable Latin-1 / Latin Extended-A / European currency or typographic glyph
+ * (e.g., é, è, à, ç, ü, ñ, ß, €) so accented characters in PDFs never fall back to a wrong font.
+ */
+export function isSupportedExtractableChar(ch: string): boolean {
+  if (!ch || ch.length !== 1) return false;
+  if (TARGET_CHAR_SET.has(ch)) return true;
+  const code = ch.charCodeAt(0);
+  if (code >= 0x00a1 && code <= 0x017f && code !== 0x00ad) return true;
+  return EXTRA_TYPOGRAPHIC_CODES.has(code);
+}
+
 const ADOBE_GLYPH_NAME_TO_CHAR: Record<string, string> = {
   space: ' ',
   exclam: '!',
@@ -155,11 +180,83 @@ const ADOBE_GLYPH_NAME_TO_CHAR: Record<string, string> = {
   braceleft: '{',
   bar: '|',
   braceright: '}',
+  // European Latin-1 & currency glyph names
+  Euro: '€',
+  sterling: '£',
+  yen: '¥',
+  degree: '°',
+  section: '§',
+  copyright: '©',
+  registered: '®',
+  endash: '–',
+  emdash: '—',
+  bullet: '•',
+  ellipsis: '…',
+  Agrave: 'À',
+  Aacute: 'Á',
+  Acircumflex: 'Â',
+  Atilde: 'Ã',
+  Adieresis: 'Ä',
+  Aring: 'Å',
+  AE: 'Æ',
+  Ccedilla: 'Ç',
+  Egrave: 'È',
+  Eacute: 'É',
+  Ecircumflex: 'Ê',
+  Edieresis: 'Ë',
+  Igrave: 'Ì',
+  Iacute: 'Í',
+  Icircumflex: 'Î',
+  Idieresis: 'Ï',
+  Ntilde: 'Ñ',
+  Ograve: 'Ò',
+  Oacute: 'Ó',
+  Ocircumflex: 'Ô',
+  Otilde: 'Õ',
+  Odieresis: 'Ö',
+  Oslash: 'Ø',
+  Ugrave: 'Ù',
+  Uacute: 'Ú',
+  Ucircumflex: 'Û',
+  Udieresis: 'Ü',
+  Yacute: 'Ý',
+  germandbls: 'ß',
+  agrave: 'à',
+  aacute: 'á',
+  acircumflex: 'â',
+  atilde: 'ã',
+  adieresis: 'ä',
+  aring: 'å',
+  ae: 'æ',
+  ccedilla: 'ç',
+  egrave: 'è',
+  eacute: 'é',
+  ecircumflex: 'ê',
+  edieresis: 'ë',
+  igrave: 'ì',
+  iacute: 'í',
+  icircumflex: 'î',
+  idieresis: 'ï',
+  ntilde: 'ñ',
+  ograve: 'ò',
+  oacute: 'ó',
+  ocircumflex: 'ô',
+  otilde: 'õ',
+  odieresis: 'ö',
+  oslash: 'ø',
+  ugrave: 'ù',
+  uacute: 'ú',
+  ucircumflex: 'û',
+  udieresis: 'ü',
+  yacute: 'ý',
+  ydieresis: 'ÿ',
+  OE: 'Œ',
+  oe: 'œ',
 };
 
 function glyphNameToChar(name: string | null | undefined): string | null {
   if (!name) return null;
-  if (name.length === 1 && name.charCodeAt(0) >= 33 && name.charCodeAt(0) <= 126) {
+  if (name.length === 1 && isSupportedExtractableChar(name)) {
     return name;
   }
   if (ADOBE_GLYPH_NAME_TO_CHAR[name]) {
@@ -167,8 +264,8 @@ function glyphNameToChar(name: string | null | undefined): string | null {
   }
   const uniMatch = name.match(/^uni([0-9A-Fa-f]{4})$/);
   if (uniMatch) {
-    const cp = parseInt(uniMatch[1], 16);
-    if (cp >= 33 && cp <= 126) return String.fromCharCode(cp);
+    const ch = String.fromCharCode(parseInt(uniMatch[1], 16));
+    if (isSupportedExtractableChar(ch)) return ch;
   }
   return null;
 }
@@ -831,7 +928,7 @@ function parseEncodingDifferences(pdfDoc: PDFDocument, fontDict: PDFDict): Map<n
     if (item instanceof PDFName) {
       const name = readPdfStr(item);
       const ch = glyphNameToChar(name);
-      if (ch && TARGET_CHAR_SET.has(ch)) {
+      if (ch && isSupportedExtractableChar(ch)) {
         map.set(curCode, ch);
       }
       curCode++;
@@ -1307,9 +1404,8 @@ export async function runHybridFontRetrieval(
       const sample = normalizeTextForCorrelation(blk.originalText || blk.text || '');
 
       if (isTargetBlock) {
-        for (const ch of blk.text) {
-          const code = ch.charCodeAt(0);
-          if (code >= 33 && code <= 126) {
+        for (const ch of blk.text.normalize('NFC')) {
+          if (isSupportedExtractableChar(ch)) {
             docCharSet.add(ch);
           } else if (TYPOGRAPHIC_CHAR_FALLBACK[ch]) {
             docCharSet.add(TYPOGRAPHIC_CHAR_FALLBACK[ch]);
@@ -1393,7 +1489,7 @@ export async function runHybridFontRetrieval(
     advanceWidth: number,
     priority: number
   ) => {
-    if (!TARGET_CHAR_SET.has(ch) || commands.length < 3) return;
+    if (!isSupportedExtractableChar(ch) || commands.length < 3) return;
     const prev = bucket.glyphs.get(ch);
     if (prev && prev.priority >= priority) return;
 
@@ -1506,33 +1602,60 @@ export async function runHybridFontRetrieval(
         const targetSnippets = targetTextByPage.get(pageKey) || [];
         const otherSnippets = otherTextByPage.get(pageKey) || [];
         const textRunsByLoadedName = new Map<string, string[]>();
+        const combinedTextByLoadedName = new Map<string, string>();
         if (textContent?.items) {
-          for (const item of textContent.items) {
-            if ('str' in item && item.fontName && item.str.trim()) {
-              const norm = normalizeTextForCorrelation(item.str);
-              if (norm.length >= 2) {
-                const list = textRunsByLoadedName.get(item.fontName) || [];
-                if (list.length < 24) list.push(norm);
-                textRunsByLoadedName.set(item.fontName, list);
+          let prevFont = '';
+          let runBuf = '';
+          const flushRun = () => {
+            if (!prevFont || !runBuf) return;
+            const norm = normalizeTextForCorrelation(runBuf);
+            if (norm.length >= 2) {
+              const list = textRunsByLoadedName.get(prevFont) || [];
+              if (list.length < 32) list.push(norm);
+              textRunsByLoadedName.set(prevFont, list);
+              const existingCombined = combinedTextByLoadedName.get(prevFont) || '';
+              if (existingCombined.length < 400) {
+                combinedTextByLoadedName.set(prevFont, existingCombined + norm);
               }
             }
+            runBuf = '';
+          };
+          for (const item of textContent.items) {
+            if ('str' in item && item.fontName) {
+              if (item.fontName !== prevFont) {
+                flushRun();
+                prevFont = item.fontName;
+              }
+              runBuf += item.str;
+            }
           }
+          flushRun();
         }
 
         const correlatesWithTargetBlocks = (loadedName: string): boolean => {
           if (targetSnippets.length === 0) return false;
           const runs = textRunsByLoadedName.get(loadedName);
-          if (!runs || runs.length === 0) return false;
+          const combined = combinedTextByLoadedName.get(loadedName) || '';
+          if ((!runs || runs.length === 0) && combined.length < 3) return false;
 
           let targetHits = 0;
           let otherHits = 0;
-          for (const run of runs) {
+          const candidates = runs && runs.length > 0 ? runs : [combined];
+          for (const run of candidates) {
             if (run.length < 3) continue;
             const probe = run.slice(0, 24);
             if (targetSnippets.some((t) => t.includes(probe) || probe.includes(t))) {
               targetHits++;
             } else if (otherSnippets.some((o) => o.includes(probe) || probe.includes(o))) {
               otherHits++;
+            }
+          }
+          if (targetHits === 0 && combined.length >= 4) {
+            for (const t of targetSnippets) {
+              if (t.length >= 4 && combined.includes(t.slice(0, 16))) {
+                targetHits++;
+                break;
+              }
             }
           }
           return targetHits > 0 && targetHits >= otherHits;
@@ -1651,7 +1774,7 @@ export async function runHybridFontRetrieval(
                 fontObj?.black ||
                 otFlags.bold ||
                 (rawDesc?.fontWeight !== undefined && rawDesc.fontWeight >= 600) ||
-                (rawDesc?.stemV !== undefined && rawDesc.stemV >= 115) ||
+                (rawDesc?.stemV !== undefined && rawDesc.stemV >= 135) ||
                 BOLD_NAME_RE.test(rawDisplayName)
             );
             const metaItalic = Boolean(
@@ -1722,12 +1845,14 @@ export async function runHybridFontRetrieval(
               const g = otFont.glyphs.get(gid);
               if (!g) continue;
               let ch: string | null = null;
-              if (g.unicode && g.unicode >= 33 && g.unicode <= 126) {
-                ch = String.fromCharCode(g.unicode);
-              } else {
+              if (g.unicode) {
+                const candidate = String.fromCharCode(g.unicode);
+                if (isSupportedExtractableChar(candidate)) ch = candidate;
+              }
+              if (!ch) {
                 ch = glyphNameToChar(g.name);
               }
-              if (ch && TARGET_CHAR_SET.has(ch)) {
+              if (ch && isSupportedExtractableChar(ch)) {
                 storeOpenTypeGlyphInBucket(bucket, ch, g, scale, 560, 3);
               }
             }
@@ -1778,29 +1903,35 @@ export async function runHybridFontRetrieval(
                 originalCharCode?: number;
                 operatorListId?: number;
                 width?: number;
+                accent?: { fontChar?: string; offset?: { x?: number; y?: number } };
               };
 
-              const rawUni = typeof rec.unicode === 'string' ? rec.unicode : '';
+              const rawUni =
+                typeof rec.unicode === 'string' ? rec.unicode.normalize('NFC') : '';
               const rawFontChar = typeof rec.fontChar === 'string' ? rec.fontChar : '';
 
               // Record printable characters seen in this font
               for (const c of rawUni) {
-                if (c.charCodeAt(0) >= 33 && c.charCodeAt(0) <= 126) {
+                if (isSupportedExtractableChar(c)) {
                   docCharSet.add(c);
                 } else if (TYPOGRAPHIC_CHAR_FALLBACK[c]) {
                   docCharSet.add(TYPOGRAPHIC_CHAR_FALLBACK[c]);
                 }
               }
 
-              // Determine target ASCII character & priority adjustment
+              // Determine target character (core ASCII or extended European/accented Unicode) & priority
               let targetChar: string | null = null;
               let charPriorityOffset = 0;
-              if (rawUni.length === 1 && TARGET_CHAR_SET.has(rawUni)) {
+              if (rawUni.length === 1 && isSupportedExtractableChar(rawUni)) {
                 targetChar = rawUni;
               } else if (rawUni.length === 1 && TYPOGRAPHIC_CHAR_FALLBACK[rawUni]) {
                 targetChar = TYPOGRAPHIC_CHAR_FALLBACK[rawUni];
                 charPriorityOffset = -1;
-              } else if (!rawUni && rawFontChar.length === 1 && TARGET_CHAR_SET.has(rawFontChar)) {
+              } else if (
+                !rawUni &&
+                rawFontChar.length === 1 &&
+                isSupportedExtractableChar(rawFontChar)
+              ) {
                 targetChar = rawFontChar;
                 charPriorityOffset = -1;
               }
@@ -1834,10 +1965,39 @@ export async function runHybridFontRetrieval(
                   const pathInfo = await resolvePdfJsObjAsync<{ path?: ArrayLike<number> }>(
                     page,
                     pathObjId,
-                    40
+                    250
                   );
                   if (pathInfo?.path && pathInfo.path.length >= 6) {
                     const cmds = decodePdfJsDrawOpsPath(pathInfo.path, 1000);
+                    // Merge composite accent outline when PDF.js splits accented Type1 glyphs (e.g. é)
+                    if (rec.accent?.fontChar) {
+                      const accentPathId = `${currentLoadedName}_path_${rec.accent.fontChar}`;
+                      const accentInfo = await resolvePdfJsObjAsync<{ path?: ArrayLike<number> }>(
+                        page,
+                        accentPathId,
+                        120
+                      );
+                      if (accentInfo?.path && accentInfo.path.length >= 6) {
+                        const dx = Math.round(rec.accent.offset?.x ?? 0);
+                        const dy = Math.round(rec.accent.offset?.y ?? 0);
+                        const accentCmds = decodePdfJsDrawOpsPath(accentInfo.path, 1000);
+                        for (const ac of accentCmds) {
+                          if (ac.type === 'Z') {
+                            cmds.push({ type: 'Z' });
+                          } else {
+                            cmds.push({
+                              type: ac.type,
+                              x: ac.x !== undefined ? ac.x + dx : undefined,
+                              y: ac.y !== undefined ? ac.y + dy : undefined,
+                              x1: ac.x1 !== undefined ? ac.x1 + dx : undefined,
+                              y1: ac.y1 !== undefined ? ac.y1 + dy : undefined,
+                              x2: ac.x2 !== undefined ? ac.x2 + dx : undefined,
+                              y2: ac.y2 !== undefined ? ac.y2 + dy : undefined,
+                            });
+                          }
+                        }
+                      }
+                    }
                     if (cmds.length >= 3) {
                       storeGlyphInBucket(bucket, targetChar, cmds, glyphWidth, effectivePriority);
                       extracted = bucket.glyphs.has(targetChar);
@@ -1928,7 +2088,7 @@ export async function runHybridFontRetrieval(
             parsedBase.bold ||
               otFlags.bold ||
               (item.fontWeight !== undefined && item.fontWeight >= 600) ||
-              (item.stemV !== undefined && item.stemV >= 115) ||
+              (item.stemV !== undefined && item.stemV >= 135) ||
               Boolean(item.flags && item.flags & 262144) ||
               BOLD_NAME_RE.test(item.baseFont)
           );
@@ -1961,20 +2121,24 @@ export async function runHybridFontRetrieval(
             if (!g) continue;
 
             let ch: string | null = null;
-            if (g.unicode && g.unicode >= 33 && g.unicode <= 126) {
-              ch = String.fromCharCode(g.unicode);
-            } else if (item.toUnicode.has(gid)) {
+            if (g.unicode) {
+              const candidate = String.fromCharCode(g.unicode);
+              if (isSupportedExtractableChar(candidate)) ch = candidate;
+            }
+            if (!ch && item.toUnicode.has(gid)) {
               const mapped = item.toUnicode.get(gid)!;
-              if (mapped.length === 1 && mapped.charCodeAt(0) >= 33 && mapped.charCodeAt(0) <= 126) {
+              if (mapped.length === 1 && isSupportedExtractableChar(mapped)) {
                 ch = mapped;
               }
-            } else if (item.differences.has(gid)) {
+            }
+            if (!ch && item.differences.has(gid)) {
               ch = item.differences.get(gid)!;
-            } else {
+            }
+            if (!ch) {
               ch = glyphNameToChar(g.name);
             }
 
-            if (ch && TARGET_CHAR_SET.has(ch)) {
+            if (ch && isSupportedExtractableChar(ch)) {
               storeOpenTypeGlyphInBucket(bucket, ch, g, scale, 560, 1);
             }
           }
@@ -2162,6 +2326,18 @@ export async function runHybridFontRetrieval(
       }
     }
 
+    // Preserve any extended extracted PDF glyphs (e.g. é, è, à, ç, ü, ß, €) in the style map
+    // so accented letters in the PDF render identically without falling back to a wrong system font.
+    for (const [extraChar, entry] of mapForStyle.entries()) {
+      if (!TARGET_CHAR_SET.has(extraChar)) {
+        fullMap[extraChar] = {
+          ...entry.glyph,
+          styleVariant: variant,
+          presentInDocumentText: docCharSet.has(extraChar),
+        };
+      }
+    }
+
     glyphsByStyle[variant] = fullMap;
 
     const medStem = medianOf(stemSamplesByStyle[variant]);
@@ -2169,11 +2345,11 @@ export async function runHybridFontRetrieval(
       styleStemWidths[variant] = Math.round(medStem);
     }
 
-    if (count > 0) {
+    if (count > 0 || mapForStyle.size > 0) {
       detectedStyles.push({
         variant,
         label: FONT_STYLE_LABELS[variant],
-        glyphCount: count,
+        glyphCount: mapForStyle.size,
         fontNames: Array.from(fontNamesByStyle[variant]).slice(0, 4),
         stemWidth: styleStemWidths[variant],
       });
@@ -2195,30 +2371,41 @@ export async function runHybridFontRetrieval(
     );
   }
 
-  // Default to strict Standard Regular (unformatted) so bold/italic letters never mix in
-  const activeStyle: FontStyleVariant = 'regular';
+  // Prefer Standard Regular whenever the PDF embeds Regular glyphs (strict separation, zero Bold/Italic bleed).
+  // When the PDF ONLY embeds a formatted variant (e.g. Bold-only heading font or Italic-only subset),
+  // automatically activate that populated variant so extracted glyphs appear immediately instead of 0/92.
+  let activeStyle: FontStyleVariant = 'regular';
+  if (mergedByStyle.regular.size === 0 && detectedStyles.length > 0) {
+    const primaryDetected = [...detectedStyles].sort((a, b) => b.glyphCount - a.glyphCount)[0];
+    activeStyle = primaryDetected.variant;
+  }
+
   const glyphs = glyphsByStyle[activeStyle];
   const extractedChars = TARGET_CHARSET.filter((ch) => glyphs[ch]?.origin === 'pdf');
   const missingChars = TARGET_CHARSET.filter((ch) => glyphs[ch]?.origin === 'missing');
+  const activeStyleTotalPdf = mergedByStyle[activeStyle].size;
+  const activeExtraCount = Math.max(0, activeStyleTotalPdf - extractedChars.length);
 
-  const otherDetectedStyles = detectedStyles.filter((s) => s.variant !== 'regular');
+  const otherDetectedStyles = detectedStyles.filter((s) => s.variant !== activeStyle);
   const totalAnyStyleCount = detectedStyles.reduce((acc, s) => acc + s.glyphCount, 0);
   const subsetCount = Math.max(1, matchedEmbeddedFontIds.size || populatedBuckets.length);
   const hasEmbeddedVectorFont = totalAnyStyleCount > 0;
+  const extraLabel =
+    activeExtraCount > 0
+      ? ` (+${activeExtraCount} accented/extended)`
+      : '';
 
   let embeddedSourceNote: string;
-  if (extractedChars.length > 0 && otherDetectedStyles.length > 0) {
+  if (activeStyle === 'regular' && activeStyleTotalPdf > 0 && otherDetectedStyles.length > 0) {
     const separatedSummary = otherDetectedStyles
       .map((s) => `${s.glyphCount} ${s.label}`)
       .join(', ');
-    embeddedSourceNote = `Extracted ${extractedChars.length} Standard Regular vector glyphs from PDF. Detected and isolated ${separatedSummary} glyph${otherDetectedStyles.length > 1 ? 's' : ''} so formatted styles never mix.`;
-  } else if (extractedChars.length > 0) {
-    embeddedSourceNote = `Extracted ${extractedChars.length} authentic Standard Regular vector glyphs directly from ${subsetCount} embedded PDF font subset${subsetCount > 1 ? 's' : ''}.`;
-  } else if (otherDetectedStyles.length > 0) {
-    const foundSummary = otherDetectedStyles
-      .map((s) => `${s.label} (${s.glyphCount})`)
-      .join(', ');
-    embeddedSourceNote = `This PDF only embeds ${foundSummary} for "${canonicalFamily}" — no unformatted Regular letters were found. Standard Regular is active so AI synthesis will generate uniform non-bold upright letters using those outlines as structural references.`;
+    embeddedSourceNote = `Extracted ${extractedChars.length}${extraLabel} Standard Regular vector glyphs from PDF. Detected and isolated ${separatedSummary} glyph${otherDetectedStyles.length > 1 ? 's' : ''} — all styles install together as a matched multi-weight font family.`;
+  } else if (activeStyle === 'regular' && activeStyleTotalPdf > 0) {
+    embeddedSourceNote = `Extracted ${extractedChars.length}${extraLabel} authentic Standard Regular vector glyphs directly from ${subsetCount} embedded PDF font subset${subsetCount > 1 ? 's' : ''}.`;
+  } else if (activeStyleTotalPdf > 0) {
+    const activeLabel = FONT_STYLE_LABELS[activeStyle];
+    embeddedSourceNote = `Extracted ${extractedChars.length}${extraLabel} authentic ${activeLabel} vector glyphs directly from PDF (no unformatted Regular subset was embedded). Switch to Standard Regular to derive unformatted outlines, or install to build a matched multi-weight family automatically.`;
   } else if (matchedUnembeddedFont) {
     embeddedSourceNote = `This PDF references "${canonicalFamily}" by name without embedding font glyph outlines (${docCharSet.size} characters used in text). Use AI synthesis below to generate a uniform Standard Regular font.`;
   } else {
@@ -2251,17 +2438,318 @@ export async function runHybridFontRetrieval(
   };
 }
 
+interface Point2D {
+  x: number;
+  y: number;
+}
+
+function pointInPolygon(pt: Point2D, poly: Point2D[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x;
+    const yi = poly[i].y;
+    const xj = poly[j].x;
+    const yj = poly[j].y;
+    const intersect =
+      yi > pt.y !== yj > pt.y &&
+      pt.x < ((xj - xi) * (pt.y - yi)) / (yj - yi + 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function signedPolygonArea(poly: Point2D[]): number {
+  let sum = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    sum += a.x * b.y - b.x * a.y;
+  }
+  return sum * 0.5;
+}
+
+function flattenCommandsToContours(commands: GlyphCommand[]): Point2D[][] {
+  const contours: Point2D[][] = [];
+  let current: Point2D[] = [];
+  let cx = 0;
+  let cy = 0;
+
+  const pushPt = (x: number, y: number) => {
+    const last = current[current.length - 1];
+    if (!last || Math.hypot(x - last.x, y - last.y) >= 0.8) {
+      current.push({ x, y });
+    }
+  };
+
+  const finalizeContour = () => {
+    if (current.length >= 2) {
+      const first = current[0];
+      const last = current[current.length - 1];
+      if (Math.hypot(first.x - last.x, first.y - last.y) < 0.8) {
+        current.pop();
+      }
+    }
+    if (current.length >= 3 && Math.abs(signedPolygonArea(current)) >= 16) {
+      contours.push(current);
+    }
+    current = [];
+  };
+
+  for (const cmd of commands) {
+    if (cmd.type === 'M') {
+      if (current.length >= 3) finalizeContour();
+      else current = [];
+      cx = cmd.x ?? 0;
+      cy = cmd.y ?? 0;
+      current.push({ x: cx, y: cy });
+    } else if (cmd.type === 'L') {
+      cx = cmd.x ?? cx;
+      cy = cmd.y ?? cy;
+      pushPt(cx, cy);
+    } else if (cmd.type === 'Q') {
+      const x1 = cmd.x1 ?? cx;
+      const y1 = cmd.y1 ?? cy;
+      const nx = cmd.x ?? cx;
+      const ny = cmd.y ?? cy;
+      const steps = 6;
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps;
+        const mt = 1 - t;
+        pushPt(
+          mt * mt * cx + 2 * mt * t * x1 + t * t * nx,
+          mt * mt * cy + 2 * mt * t * y1 + t * t * ny
+        );
+      }
+      cx = nx;
+      cy = ny;
+    } else if (cmd.type === 'C') {
+      const x1 = cmd.x1 ?? cx;
+      const y1 = cmd.y1 ?? cy;
+      const x2 = cmd.x2 ?? cx;
+      const y2 = cmd.y2 ?? cy;
+      const nx = cmd.x ?? cx;
+      const ny = cmd.y ?? cy;
+      const steps = 8;
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps;
+        const mt = 1 - t;
+        pushPt(
+          mt * mt * mt * cx +
+            3 * mt * mt * t * x1 +
+            3 * mt * t * t * x2 +
+            t * t * t * nx,
+          mt * mt * mt * cy +
+            3 * mt * mt * t * y1 +
+            3 * mt * t * t * y2 +
+            t * t * t * ny
+        );
+      }
+      cx = nx;
+      cy = ny;
+    } else if (cmd.type === 'Z') {
+      finalizeContour();
+    }
+  }
+  if (current.length >= 3) finalizeContour();
+  return contours;
+}
+
 /**
- * Compiles all extracted PDF glyphs + AI-synthesized glyphs into a 100% real,
- * spec-compliant OpenType `.otf` binary ready for browser FontFace rendering,
- * pdf-lib fontkit embedding, and direct `.otf` file export.
+ * Winding-independent 2D vector contour weight adjustment (emboldening / thinning) in 1000-UPM space.
+ * Positive `offsetUnits` expands outer boundaries outward and shrinks inner holes inward (making stems thicker);
+ * negative `offsetUnits` does the reverse (making stems thinner).
+ */
+export function adjustGlyphCommandsWeight(
+  commands: GlyphCommand[],
+  offsetUnits: number,
+  advanceWidth: number
+): { commands: GlyphCommand[]; advanceWidth: number } {
+  if (!Number.isFinite(offsetUnits) || Math.abs(offsetUnits) < 0.5 || commands.length < 3) {
+    return { commands, advanceWidth };
+  }
+
+  const clampedOffset = Math.max(-35, Math.min(55, offsetUnits));
+  const contours = flattenCommandsToContours(commands);
+  if (contours.length === 0) return { commands, advanceWidth };
+
+  const areas = contours.map(signedPolygonArea);
+  const bboxes = contours.map((poly) => {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of poly) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return { minX, maxX, minY, maxY, w: maxX - minX, h: maxY - minY };
+  });
+
+  // Determine exact nesting depth of every contour so outer vs inner hole direction is always right
+  // regardless of TrueType vs CFF winding convention
+  const depths = contours.map((poly, idx) => {
+    let depth = 0;
+    const probe = poly[0];
+    const b = bboxes[idx];
+    for (let j = 0; j < contours.length; j++) {
+      if (j === idx) continue;
+      const ob = bboxes[j];
+      if (
+        probe.x < ob.minX ||
+        probe.x > ob.maxX ||
+        probe.y < ob.minY ||
+        probe.y > ob.maxY ||
+        Math.abs(areas[j]) <= Math.abs(areas[idx])
+      ) {
+        continue;
+      }
+      if (b.w <= ob.w + 1 && b.h <= ob.h + 1 && pointInPolygon(probe, contours[j])) {
+        depth++;
+      }
+    }
+    return depth;
+  });
+
+  const shiftX = clampedOffset > 0 ? Math.round(clampedOffset * 0.45) : 0;
+  const outCommands: GlyphCommand[] = [];
+
+  for (let cIdx = 0; cIdx < contours.length; cIdx++) {
+    const poly = contours[cIdx];
+    const n = poly.length;
+    const area = areas[cIdx];
+    const isHole = depths[cIdx] % 2 === 1;
+    const bb = bboxes[cIdx];
+
+    // Right-hand normal (dy, -dx) points outward for CCW (area > 0) and inward for CW (area < 0)
+    const outwardSign = area > 0 ? 1 : -1;
+    // Expanding filled ink moves outer boundaries outward (+outwardSign) and holes inward (-outwardSign)
+    const inkExpandSign = isHole ? -outwardSign : outwardSign;
+
+    // Prevent small counters/holes or thin strokes from collapsing or inverting
+    const isShrinkingThisContour = (isHole && clampedOffset > 0) || (!isHole && clampedOffset < 0);
+    const maxSafeMag = isShrinkingThisContour
+      ? Math.max(2, Math.min(Math.abs(clampedOffset), Math.min(bb.w, bb.h) * 0.34))
+      : Math.abs(clampedOffset);
+    const effectiveOffset = Math.sign(clampedOffset) * maxSafeMag;
+
+    // Precompute edge unit normals in ink-expansion direction
+    const edgeNormals: Point2D[] = [];
+    for (let i = 0; i < n; i++) {
+      const a = poly[i];
+      const b = poly[(i + 1) % n];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy) || 1;
+      edgeNormals.push({
+        x: (dy / len) * inkExpandSign,
+        y: (-dx / len) * inkExpandSign,
+      });
+    }
+
+    const displaced: Point2D[] = [];
+    for (let i = 0; i < n; i++) {
+      const nPrev = edgeNormals[(i - 1 + n) % n];
+      const nNext = edgeNormals[i];
+      const mx = nPrev.x + nNext.x;
+      const my = nPrev.y + nNext.y;
+      const mlen = Math.hypot(mx, my);
+
+      let dx = nNext.x * effectiveOffset;
+      let dy = nNext.y * effectiveOffset;
+      if (mlen > 0.01) {
+        const bx = mx / mlen;
+        const by = my / mlen;
+        const cosHalf = Math.max(0.48, bx * nNext.x + by * nNext.y);
+        const miterScale = Math.min(1.9, 1 / cosHalf);
+        dx = bx * effectiveOffset * miterScale;
+        dy = by * effectiveOffset * miterScale;
+      }
+
+      const px = Math.round(poly[i].x + dx + shiftX);
+      const py = Math.round(poly[i].y + dy);
+      const prevOut = displaced[displaced.length - 1];
+      if (!prevOut || Math.hypot(px - prevOut.x, py - prevOut.y) >= 1) {
+        displaced.push({ x: px, y: py });
+      }
+    }
+
+    if (displaced.length < 3) continue;
+    // Skip any contour whose area inverted during heavy thinning
+    const newArea = signedPolygonArea(displaced);
+    if (Math.sign(newArea) !== Math.sign(area) || Math.abs(newArea) < 12) {
+      // Fall back to original contour untouched rather than producing an inverted hole
+      outCommands.push({ type: 'M', x: Math.round(poly[0].x + shiftX), y: Math.round(poly[0].y) });
+      for (let i = 1; i < poly.length; i++) {
+        outCommands.push({
+          type: 'L',
+          x: Math.round(poly[i].x + shiftX),
+          y: Math.round(poly[i].y),
+        });
+      }
+      outCommands.push({ type: 'Z' });
+      continue;
+    }
+
+    outCommands.push({ type: 'M', x: displaced[0].x, y: displaced[0].y });
+    for (let i = 1; i < displaced.length; i++) {
+      outCommands.push({ type: 'L', x: displaced[i].x, y: displaced[i].y });
+    }
+    outCommands.push({ type: 'Z' });
+  }
+
+  if (outCommands.length < 3) return { commands, advanceWidth };
+
+  const adjustedAdv = Math.max(
+    160,
+    Math.min(1400, Math.round(advanceWidth + clampedOffset * 1.45))
+  );
+  return { commands: outCommands, advanceWidth: adjustedAdv };
+}
+
+/**
+ * Applies a clean typographic italic slant (default 11.3°, tan ≈ 0.20) to glyph commands.
+ */
+export function obliqueGlyphCommands(commands: GlyphCommand[], slantTan = 0.2): GlyphCommand[] {
+  return commands.map((cmd) => {
+    if (cmd.type === 'Z') return { type: 'Z' };
+    const out: GlyphCommand = { type: cmd.type };
+    if (cmd.x !== undefined && cmd.y !== undefined) {
+      out.x = Math.round(cmd.x + cmd.y * slantTan);
+      out.y = Math.round(cmd.y);
+    }
+    if (cmd.x1 !== undefined && cmd.y1 !== undefined) {
+      out.x1 = Math.round(cmd.x1 + cmd.y1 * slantTan);
+      out.y1 = Math.round(cmd.y1);
+    }
+    if (cmd.x2 !== undefined && cmd.y2 !== undefined) {
+      out.x2 = Math.round(cmd.x2 + cmd.y2 * slantTan);
+      out.y2 = Math.round(cmd.y2);
+    }
+    return out;
+  });
+}
+
+/**
+ * Compiles all extracted PDF glyphs + AI-synthesized glyphs (including extended Latin/accented
+ * characters extracted from the PDF) into a 100% real, spec-compliant OpenType `.otf` binary
+ * ready for browser FontFace rendering, pdf-lib fontkit embedding, and direct `.otf` export.
  */
 export function compileHybridOtfFont(
   familyName: string,
   metrics: FontMetricsNormalized,
   glyphMap: Record<string, RetrievedGlyph>,
-  styleVariant: FontStyleVariant = 'regular'
-): { bytes: Uint8Array; fileName: string; glyphCount: number; cleanFamilyName: string } {
+  styleVariant: FontStyleVariant = 'regular',
+  thicknessOffsetUnits = 0
+): {
+  bytes: Uint8Array;
+  fileName: string;
+  glyphCount: number;
+  cleanFamilyName: string;
+  fontWeight: number;
+  fontStyle: 'normal' | 'italic';
+} {
   const cleanFamily = familyName.replace(/[^A-Za-z0-9 \-]/g, '').trim() || 'HybridFont';
   const otGlyphs: opentype.Glyph[] = [];
 
@@ -2287,7 +2775,10 @@ export function compileHybridOtfFont(
   );
 
   // 2. Space glyph (unicode 32)
-  const spaceWidth = Math.max(220, Math.round(metrics.avgAdvanceWidth * 0.48));
+  const spaceWidth = Math.max(
+    220,
+    Math.round(metrics.avgAdvanceWidth * 0.48 + Math.max(0, thicknessOffsetUnits) * 0.6)
+  );
   otGlyphs.push(
     new opentype.Glyph({
       name: 'space',
@@ -2297,14 +2788,26 @@ export function compileHybridOtfFont(
     })
   );
 
-  // 3. All extracted PDF & AI-synthesized glyphs
+  // 3. Collect all core TARGET_CHARSET chars + any extended PDF characters (e.g. é, è, à, ç, ü, €)
+  const orderedChars: string[] = [...TARGET_CHARSET];
+  const seenChars = new Set<string>(TARGET_CHARSET);
+  const extraChars = Object.keys(glyphMap)
+    .filter((ch) => !seenChars.has(ch) && ch.length === 1)
+    .sort((a, b) => a.charCodeAt(0) - b.charCodeAt(0));
+  orderedChars.push(...extraChars);
+
   let compiledCount = 0;
-  for (const ch of TARGET_CHARSET) {
+  for (const ch of orderedChars) {
     const entry = glyphMap[ch];
     if (!entry || entry.origin === 'missing' || entry.commands.length < 3) continue;
 
+    const adjusted =
+      Math.abs(thicknessOffsetUnits) >= 0.5
+        ? adjustGlyphCommandsWeight(entry.commands, thicknessOffsetUnits, entry.advanceWidth)
+        : { commands: entry.commands, advanceWidth: entry.advanceWidth };
+
     const p = new opentype.Path();
-    for (const cmd of entry.commands) {
+    for (const cmd of adjusted.commands) {
       if (cmd.type === 'M') p.moveTo(cmd.x ?? 0, cmd.y ?? 0);
       else if (cmd.type === 'L') p.lineTo(cmd.x ?? 0, cmd.y ?? 0);
       else if (cmd.type === 'Q')
@@ -2325,7 +2828,7 @@ export function compileHybridOtfFont(
       new opentype.Glyph({
         name: `u${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}`,
         unicode: ch.charCodeAt(0),
-        advanceWidth: Math.max(160, Math.min(1300, Math.round(entry.advanceWidth || 560))),
+        advanceWidth: Math.max(160, Math.min(1400, Math.round(adjusted.advanceWidth || 560))),
         path: p,
       })
     );
@@ -2344,6 +2847,8 @@ export function compileHybridOtfFont(
     italic: 'Italic',
     boldItalic: 'BoldItalic',
   };
+  const isBoldVariant = styleVariant === 'bold' || styleVariant === 'boldItalic';
+  const isItalicVariant = styleVariant === 'italic' || styleVariant === 'boldItalic';
 
   const font = new opentype.Font({
     familyName: cleanFamily,
@@ -2354,6 +2859,20 @@ export function compileHybridOtfFont(
     glyphs: otGlyphs,
   });
 
+  // Set exact OpenType OS/2 weightClass & selection bits so browsers, OS viewers, and pdf-lib
+  // recognize Regular (400) vs Bold (700) vs Italic accurately.
+  const os2Table = font.tables?.os2 as
+    | { usWeightClass?: number; fsSelection?: number }
+    | undefined;
+  if (os2Table) {
+    os2Table.usWeightClass = isBoldVariant ? 700 : 400;
+    let sel = 0;
+    if (isBoldVariant) sel |= 0x20;
+    if (isItalicVariant) sel |= 0x01;
+    if (!isBoldVariant && !isItalicVariant) sel |= 0x40;
+    os2Table.fsSelection = sel;
+  }
+
   const arrayBuffer = font.toArrayBuffer();
   const bytes = new Uint8Array(arrayBuffer);
   const slug = cleanFamily.replace(/\s+/g, '-') || 'HybridFont';
@@ -2363,7 +2882,211 @@ export function compileHybridOtfFont(
     fileName: `${slug}-${styleSlugMap[styleVariant]}-Hybrid.otf`,
     glyphCount: compiledCount,
     cleanFamilyName: cleanFamily,
+    fontWeight: isBoldVariant ? 700 : 400,
+    fontStyle: isItalicVariant ? 'italic' : 'normal',
   };
+}
+
+export interface CompiledHybridFontFace {
+  styleVariant: FontStyleVariant;
+  familyName: string;
+  fileName: string;
+  bytes: Uint8Array;
+  glyphCount: number;
+  fontWeight: number;
+  fontStyle: 'normal' | 'italic';
+}
+
+/**
+ * Compiles a complete multi-weight OpenType font family (Regular 400 + Bold 700 + Italic + Bold Italic)
+ * from the isolated per-style glyph maps. Authentic PDF Bold/Italic outlines are used wherever extracted;
+ * any characters missing in Bold/Italic are automatically synthesized via geometric contour emboldening
+ * (calibrated to the PDF's measured Bold-vs-Regular stem delta) or 11° obliquing from Regular.
+ */
+export function buildHybridFontFamilyArtifacts(params: {
+  familyName: string;
+  metrics: FontMetricsNormalized;
+  glyphMapsByStyle: Partial<Record<FontStyleVariant, Record<string, RetrievedGlyph>>>;
+  styleStemWidths: Partial<Record<FontStyleVariant, number>>;
+  estimatedRegularStemWidth: number;
+  thicknessOffsetUnits?: number;
+}): CompiledHybridFontFace[] {
+  const {
+    familyName,
+    metrics,
+    glyphMapsByStyle,
+    styleStemWidths,
+    estimatedRegularStemWidth,
+    thicknessOffsetUnits = 0,
+  } = params;
+
+  const regularSource = glyphMapsByStyle.regular || {};
+  const boldSource = glyphMapsByStyle.bold || {};
+  const italicSource = glyphMapsByStyle.italic || {};
+  const boldItalicSource = glyphMapsByStyle.boldItalic || {};
+
+  // Auto-calibrate bold contour expansion to match the PDF's real Bold vs Regular stem difference
+  const measuredRegStem = styleStemWidths.regular || estimatedRegularStemWidth || 86;
+  const measuredBoldStem = styleStemWidths.bold;
+  const autoBoldDelta =
+    measuredBoldStem !== undefined && measuredBoldStem > measuredRegStem + 14
+      ? Math.max(14, Math.min(34, Math.round((measuredBoldStem - measuredRegStem) / 2)))
+      : Math.max(18, Math.min(30, Math.round(measuredRegStem * 0.28)));
+
+  const hasUsable = (g: RetrievedGlyph | undefined): g is RetrievedGlyph =>
+    Boolean(g && g.origin !== 'missing' && g.commands.length >= 3);
+
+  // Collect union of all available characters across all style maps
+  const allChars = new Set<string>(TARGET_CHARSET);
+  for (const map of [regularSource, boldSource, italicSource, boldItalicSource]) {
+    for (const ch of Object.keys(map)) allChars.add(ch);
+  }
+
+  // 1. Build complete Regular map (applying user thickness offset if set)
+  const regularBuilt: Record<string, RetrievedGlyph> = {};
+  for (const ch of allChars) {
+    const reg = regularSource[ch];
+    if (hasUsable(reg)) {
+      const adj = adjustGlyphCommandsWeight(reg.commands, thicknessOffsetUnits, reg.advanceWidth);
+      regularBuilt[ch] = {
+        ...reg,
+        styleVariant: 'regular',
+        commands: adj.commands,
+        advanceWidth: adj.advanceWidth,
+      };
+    } else if (hasUsable(boldSource[ch])) {
+      // If a PDF char ONLY appeared in Bold, thin it down for Regular so it never falls back
+      const b = boldSource[ch];
+      const adj = adjustGlyphCommandsWeight(
+        b.commands,
+        -Math.round(autoBoldDelta * 0.8) + thicknessOffsetUnits,
+        b.advanceWidth
+      );
+      regularBuilt[ch] = {
+        ...b,
+        styleVariant: 'regular',
+        commands: adj.commands,
+        advanceWidth: adj.advanceWidth,
+      };
+    } else if (hasUsable(italicSource[ch])) {
+      const it = italicSource[ch];
+      const upright = obliqueGlyphCommands(it.commands, -0.2);
+      const adj = adjustGlyphCommandsWeight(upright, thicknessOffsetUnits, it.advanceWidth);
+      regularBuilt[ch] = {
+        ...it,
+        styleVariant: 'regular',
+        commands: adj.commands,
+        advanceWidth: adj.advanceWidth,
+      };
+    } else if (hasUsable(boldItalicSource[ch])) {
+      const bi = boldItalicSource[ch];
+      const upright = obliqueGlyphCommands(bi.commands, -0.2);
+      const adj = adjustGlyphCommandsWeight(
+        upright,
+        -Math.round(autoBoldDelta * 0.8) + thicknessOffsetUnits,
+        bi.advanceWidth
+      );
+      regularBuilt[ch] = {
+        ...bi,
+        styleVariant: 'regular',
+        commands: adj.commands,
+        advanceWidth: adj.advanceWidth,
+      };
+    }
+  }
+
+  // 2. Build complete Bold map: authentic PDF/AI Bold glyphs first, auto-emboldened Regular for the rest
+  const boldBuilt: Record<string, RetrievedGlyph> = {};
+  for (const ch of allChars) {
+    const b = boldSource[ch];
+    if (hasUsable(b)) {
+      const adj = adjustGlyphCommandsWeight(b.commands, thicknessOffsetUnits, b.advanceWidth);
+      boldBuilt[ch] = {
+        ...b,
+        styleVariant: 'bold',
+        commands: adj.commands,
+        advanceWidth: adj.advanceWidth,
+      };
+    } else if (hasUsable(regularBuilt[ch])) {
+      const r = regularBuilt[ch];
+      const adj = adjustGlyphCommandsWeight(r.commands, autoBoldDelta, r.advanceWidth);
+      boldBuilt[ch] = {
+        ...r,
+        styleVariant: 'bold',
+        commands: adj.commands,
+        advanceWidth: adj.advanceWidth,
+      };
+    }
+  }
+
+  // 3. Build complete Italic map: authentic PDF/AI Italic glyphs first, auto-obliqued Regular for the rest
+  const italicBuilt: Record<string, RetrievedGlyph> = {};
+  for (const ch of allChars) {
+    const it = italicSource[ch];
+    if (hasUsable(it)) {
+      const adj = adjustGlyphCommandsWeight(it.commands, thicknessOffsetUnits, it.advanceWidth);
+      italicBuilt[ch] = {
+        ...it,
+        styleVariant: 'italic',
+        commands: adj.commands,
+        advanceWidth: adj.advanceWidth,
+      };
+    } else if (hasUsable(regularBuilt[ch])) {
+      const r = regularBuilt[ch];
+      italicBuilt[ch] = {
+        ...r,
+        styleVariant: 'italic',
+        commands: obliqueGlyphCommands(r.commands, 0.2),
+      };
+    }
+  }
+
+  // 4. Build complete Bold Italic map
+  const boldItalicBuilt: Record<string, RetrievedGlyph> = {};
+  for (const ch of allChars) {
+    const bi = boldItalicSource[ch];
+    if (hasUsable(bi)) {
+      const adj = adjustGlyphCommandsWeight(bi.commands, thicknessOffsetUnits, bi.advanceWidth);
+      boldItalicBuilt[ch] = {
+        ...bi,
+        styleVariant: 'boldItalic',
+        commands: adj.commands,
+        advanceWidth: adj.advanceWidth,
+      };
+    } else if (hasUsable(boldBuilt[ch])) {
+      const b = boldBuilt[ch];
+      boldItalicBuilt[ch] = {
+        ...b,
+        styleVariant: 'boldItalic',
+        commands: obliqueGlyphCommands(b.commands, 0.2),
+      };
+    }
+  }
+
+  const specs: Array<{ variant: FontStyleVariant; map: Record<string, RetrievedGlyph> }> = [
+    { variant: 'regular', map: regularBuilt },
+    { variant: 'bold', map: boldBuilt },
+    { variant: 'italic', map: italicBuilt },
+    { variant: 'boldItalic', map: boldItalicBuilt },
+  ];
+
+  const faces: CompiledHybridFontFace[] = [];
+  for (const spec of specs) {
+    const compiled = compileHybridOtfFont(familyName, metrics, spec.map, spec.variant, 0);
+    if (compiled.glyphCount > 0) {
+      faces.push({
+        styleVariant: spec.variant,
+        familyName: compiled.cleanFamilyName,
+        fileName: compiled.fileName,
+        bytes: compiled.bytes,
+        glyphCount: compiled.glyphCount,
+        fontWeight: compiled.fontWeight,
+        fontStyle: compiled.fontStyle,
+      });
+    }
+  }
+
+  return faces;
 }
 
 export function triggerOtfDownload(bytes: Uint8Array, fileName: string): void {

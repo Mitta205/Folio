@@ -1014,6 +1014,14 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                       fontStyle: block.style.italic ? 'italic' : 'normal',
                       textDecoration: textDecorationParts.join(' ') || 'none',
                       color: block.style.color,
+                      WebkitTextStroke:
+                        block.style.strokeWeight && block.style.strokeWeight > 0
+                          ? `${(block.style.strokeWeight * zoom).toFixed(2)}px ${block.style.color}`
+                          : undefined,
+                      paintOrder:
+                        block.style.strokeWeight && block.style.strokeWeight > 0
+                          ? 'stroke fill'
+                          : undefined,
                       textAlign: block.style.align,
                       lineHeight: block.style.lineHeight,
                       letterSpacing: `${block.style.letterSpacing * zoom}px`,
@@ -1030,6 +1038,14 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                       fontStyle: block.style.italic ? 'italic' : 'normal',
                       textDecoration: textDecorationParts.join(' ') || 'none',
                       color: block.style.color,
+                      WebkitTextStroke:
+                        block.style.strokeWeight && block.style.strokeWeight > 0
+                          ? `${(block.style.strokeWeight * zoom).toFixed(2)}px ${block.style.color}`
+                          : undefined,
+                      paintOrder:
+                        block.style.strokeWeight && block.style.strokeWeight > 0
+                          ? 'stroke fill'
+                          : undefined,
                       textAlign: block.style.align,
                       lineHeight: block.style.lineHeight,
                       letterSpacing: `${block.style.letterSpacing * zoom}px`,

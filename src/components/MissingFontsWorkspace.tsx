@@ -33,9 +33,12 @@ import {
   SIGN_CHARS,
   TARGET_CHARSET,
   UPPERCASE_CHARS,
+  adjustGlyphCommandsWeight,
+  buildHybridFontFamilyArtifacts,
   commandsToPathString,
   compileHybridOtfFont,
   glyphCommandsToSvgD,
+  obliqueGlyphCommands,
   parseFontPathString,
   runHybridFontRetrieval,
   triggerOtfDownload,
@@ -53,6 +56,12 @@ interface MissingFontsWorkspaceProps {
     targetPdfFamily: string;
     fileName: string;
     bytes: Uint8Array;
+    faces?: Array<{
+      fileName: string;
+      bytes: Uint8Array;
+      fontWeight: number;
+      fontStyle: 'normal' | 'italic';
+    }>;
   }) => Promise<void>;
   onUploadFontForFamily: (targetPdfFamily?: string) => void;
   onLoadCustomFontDemoPdf: () => Promise<void>;
@@ -145,8 +154,9 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
   const [synthError, setSynthError] = useState<string | null>(null);
   const cancelSynthRef = useRef(false);
 
-  // Live compiled preview FontFace state
+  // Live compiled preview FontFace state + manual vector stroke thickness adjustment
   const [previewFontFamily, setPreviewFontFamily] = useState<string | null>(null);
+  const [thicknessOffset, setThicknessOffset] = useState<number>(0);
   const [previewSampleText, setPreviewSampleText] = useState(
     'Quick zephyrs blow, vexing daft Jim! 0123456789? @#$%'
   );
@@ -206,6 +216,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
     setSelectedFamily(family);
     setRetrieval(null);
     setActiveStyle('regular');
+    setThicknessOffset(0);
     setGlyphMapsByStyle({});
     setSelectedMissingChars(new Set());
     setFocusedChar(null);
@@ -241,6 +252,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
       );
       setRetrieval(result);
       setActiveStyle(result.activeStyle);
+      setThicknessOffset(0);
       setGlyphMapsByStyle({ ...result.glyphsByStyle });
       setSelectedMissingChars(new Set());
       setFocusedChar(result.extractedChars[0] || result.missingChars[0] || null);
@@ -253,13 +265,16 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
     }
   };
 
-  // Re-compile a live browser preview FontFace whenever extracted/AI glyphs change
+  // Re-compile a live browser preview FontFace whenever extracted/AI glyphs or thickness change
   const glyphSignature = useMemo(() => {
-    return `${activeStyle}|` + TARGET_CHARSET.map((c) => {
-      const g = glyphMap[c];
-      return g && g.origin !== 'missing' ? `${c}:${g.origin}:${g.commands.length}` : '';
-    }).join('|');
-  }, [activeStyle, glyphMap]);
+    return (
+      `${activeStyle}|${thicknessOffset}|` +
+      TARGET_CHARSET.map((c) => {
+        const g = glyphMap[c];
+        return g && g.origin !== 'missing' ? `${c}:${g.origin}:${g.commands.length}` : '';
+      }).join('|')
+    );
+  }, [activeStyle, thicknessOffset, glyphMap]);
 
   useEffect(() => {
     if (!retrieval) return;
@@ -272,42 +287,48 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
     }
 
     let cancelled = false;
-    const previewName = `FolioPreview_${Date.now().toString(36)}`;
-    try {
-      const compiled = compileHybridOtfFont(
-        previewName,
-        retrieval.metrics,
-        glyphMap,
-        activeStyle
-      );
-      const copy = new Uint8Array(compiled.bytes.byteLength);
-      copy.set(compiled.bytes);
-      const face = new FontFace(previewName, copy.buffer);
-      face
-        .load()
-        .then((loaded) => {
-          if (cancelled) return;
-          document.fonts.add(loaded);
-          setPreviewFontFamily(previewName);
-        })
-        .catch(() => {
-          // Ignore transient preview errors
-        });
-    } catch {
-      // Ignore compile errors during partial state
-    }
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      const previewName = `FolioPreview_${Date.now().toString(36)}`;
+      try {
+        const compiled = compileHybridOtfFont(
+          previewName,
+          retrieval.metrics,
+          glyphMap,
+          activeStyle,
+          thicknessOffset
+        );
+        const copy = new Uint8Array(compiled.bytes.byteLength);
+        copy.set(compiled.bytes);
+        const face = new FontFace(previewName, copy.buffer);
+        face
+          .load()
+          .then((loaded) => {
+            if (cancelled) return;
+            document.fonts.add(loaded);
+            setPreviewFontFamily(previewName);
+          })
+          .catch(() => {
+            // Ignore transient preview errors
+          });
+      } catch {
+        // Ignore compile errors during partial state
+      }
+    }, 90);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [retrieval, glyphSignature, activeStyle]);
+  }, [retrieval, glyphSignature, activeStyle, thicknessOffset]);
 
-  // Derived glyph statistics
+  // Derived glyph statistics (core 92 ASCII + extended accented PDF chars + cross-style count)
   const stats = useMemo(() => {
     let pdfCount = 0;
     let aiCount = 0;
     let missingCount = 0;
     const missingList: string[] = [];
+    const coreSet = new Set(TARGET_CHARSET);
     for (const ch of TARGET_CHARSET) {
       const g = glyphMap[ch];
       if (!g || g.origin === 'missing') {
@@ -319,8 +340,78 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
         aiCount++;
       }
     }
-    return { pdfCount, aiCount, missingCount, missingList, total: TARGET_CHARSET.length };
-  }, [glyphMap]);
+    let extraPdfCount = 0;
+    for (const [ch, g] of Object.entries(glyphMap)) {
+      if (!coreSet.has(ch) && g && g.origin === 'pdf' && g.commands.length >= 3) {
+        extraPdfCount++;
+      }
+    }
+    let anyStyleGlyphCount = 0;
+    for (const map of Object.values(glyphMapsByStyle)) {
+      if (!map) continue;
+      for (const g of Object.values(map)) {
+        if (g && g.origin !== 'missing' && g.commands.length >= 3) {
+          anyStyleGlyphCount++;
+        }
+      }
+    }
+    return {
+      pdfCount,
+      aiCount,
+      missingCount,
+      missingList,
+      extraPdfCount,
+      anyStyleGlyphCount,
+      total: TARGET_CHARSET.length,
+    };
+  }, [glyphMap, glyphMapsByStyle]);
+
+  // One-click normalization: derive Standard Regular outlines from an extracted Bold/Italic PDF style
+  const handleDeriveRegularFromStyle = (sourceVariant: FontStyleVariant) => {
+    if (!retrieval || sourceVariant === 'regular') return;
+    const srcMap = glyphMapsByStyle[sourceVariant] || retrieval.glyphsByStyle[sourceVariant];
+    if (!srcMap) return;
+
+    const measuredReg = retrieval.estimatedRegularStemWidth || 86;
+    const measuredSrc = retrieval.styleStemWidths[sourceVariant];
+    const boldDelta =
+      measuredSrc !== undefined && measuredSrc > measuredReg + 14
+        ? Math.max(14, Math.min(34, Math.round((measuredSrc - measuredReg) / 2)))
+        : Math.max(18, Math.min(30, Math.round(measuredReg * 0.28)));
+    const isSrcBold = sourceVariant === 'bold' || sourceVariant === 'boldItalic';
+    const isSrcItalic = sourceVariant === 'italic' || sourceVariant === 'boldItalic';
+
+    setGlyphMapsByStyle((prevAll) => {
+      const nextReg: Record<string, RetrievedGlyph> = { ...(prevAll.regular || {}) };
+      for (const [ch, g] of Object.entries(srcMap)) {
+        if (!g || g.origin === 'missing' || g.commands.length < 3) continue;
+        if (nextReg[ch] && nextReg[ch].origin === 'pdf' && nextReg[ch].commands.length >= 3) {
+          continue;
+        }
+        let cmds = g.commands;
+        let adv = g.advanceWidth;
+        if (isSrcItalic) {
+          cmds = obliqueGlyphCommands(cmds, -0.2);
+        }
+        if (isSrcBold) {
+          const thinned = adjustGlyphCommandsWeight(cmds, -Math.round(boldDelta * 0.8), adv);
+          cmds = thinned.commands;
+          adv = thinned.advanceWidth;
+        }
+        nextReg[ch] = {
+          ...g,
+          origin: 'pdf',
+          styleVariant: 'regular',
+          commands: cmds,
+          advanceWidth: adv,
+          pathString: commandsToPathString(cmds),
+        };
+      }
+      return { ...prevAll, regular: nextReg };
+    });
+    setActiveStyle('regular');
+    setInstalledNotice(null);
+  };
 
   // Pick up to 10 diverse extracted PDF reference glyphs strictly from a single style bucket.
   // If Standard Regular has 0 PDF glyphs (e.g. PDF only embedded Bold/Italic), borrow the closest
@@ -510,30 +601,45 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
     }
   };
 
-  // Step 3a: Compile hybrid .otf & install directly into Folio editor + PDF exporter
+  // Step 3a: Compile full multi-weight hybrid .otf family (Regular + Bold + Italic + Bold Italic)
+  // and install directly into Folio editor + PDF exporter
   const handleInstallCompiledFont = async () => {
     if (!retrieval) return;
     setInstalling(true);
     setSynthError(null);
     try {
-      const compiled = compileHybridOtfFont(
-        retrieval.canonicalFamily,
-        retrieval.metrics,
-        glyphMap,
-        activeStyle
-      );
-      if (compiled.glyphCount === 0) {
+      const familyFaces = buildHybridFontFamilyArtifacts({
+        familyName: retrieval.canonicalFamily,
+        metrics: retrieval.metrics,
+        glyphMapsByStyle,
+        styleStemWidths: retrieval.styleStemWidths,
+        estimatedRegularStemWidth: retrieval.estimatedRegularStemWidth,
+        thicknessOffsetUnits: thicknessOffset,
+      });
+      if (familyFaces.length === 0) {
         setSynthError('Extract or synthesize at least one glyph before compiling.');
         return;
       }
+      const primaryFace =
+        familyFaces.find((f) => f.styleVariant === 'regular') || familyFaces[0];
       await onInstallHybridFont({
-        familyName: compiled.cleanFamilyName,
+        familyName: primaryFace.familyName,
         targetPdfFamily: retrieval.canonicalFamily,
-        fileName: compiled.fileName,
-        bytes: compiled.bytes,
+        fileName: primaryFace.fileName,
+        bytes: primaryFace.bytes,
+        faces: familyFaces.map((f) => ({
+          fileName: f.fileName,
+          bytes: f.bytes,
+          fontWeight: f.fontWeight,
+          fontStyle: f.fontStyle,
+        })),
       });
+      const thicknessNote =
+        thicknessOffset !== 0
+          ? ` with ${thicknessOffset > 0 ? `+${thicknessOffset}` : thicknessOffset}u thickness`
+          : '';
       setInstalledNotice(
-        `Installed "${compiled.fileName}" (${FONT_STYLE_LABELS[activeStyle]}, ${compiled.glyphCount} glyphs) — active now in the PDF editor and embedded on PDF export.`
+        `Installed "${primaryFace.familyName}" multi-weight family (${familyFaces.length} styles: Regular, Bold, Italic, Bold Italic${thicknessNote}) — bold headings and regular body text now match automatically in editor & PDF export.`
       );
     } catch (err) {
       setSynthError(err instanceof Error ? err.message : 'Could not compile hybrid font.');
@@ -542,7 +648,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
     }
   };
 
-  // Step 3b: Export downloadable .OTF font file
+  // Step 3b: Export downloadable .OTF font file (with current style & thickness adjustment)
   const handleExportOtf = () => {
     if (!retrieval) return;
     setSynthError(null);
@@ -551,7 +657,8 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
         retrieval.canonicalFamily,
         retrieval.metrics,
         glyphMap,
-        activeStyle
+        activeStyle,
+        thicknessOffset
       );
       if (compiled.glyphCount === 0) {
         setSynthError('No glyphs available to export yet.');
@@ -888,7 +995,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={handleExportOtf}
-                    disabled={stats.pdfCount + stats.aiCount === 0}
+                    disabled={stats.pdfCount + stats.aiCount + stats.extraPdfCount === 0}
                     className="h-8 px-3 text-xs font-medium text-[#111827] bg-white hover:bg-[#F8F9FB] disabled:opacity-40 border border-[#D4DAE4] rounded-md inline-flex items-center gap-1.5 transition-colors"
                   >
                     <Download className="w-3.5 h-3.5" />
@@ -897,7 +1004,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={handleInstallCompiledFont}
-                    disabled={installing || stats.pdfCount + stats.aiCount === 0}
+                    disabled={installing || stats.anyStyleGlyphCount === 0}
                     className="h-8 px-3.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-40 rounded-md inline-flex items-center gap-1.5 transition-colors"
                   >
                     {installing ? (
@@ -952,6 +1059,23 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
                       </button>
                     );
                   })}
+                  {activeStyle === 'regular' &&
+                    stats.pdfCount === 0 &&
+                    retrieval.detectedStyles.some((s) => s.variant !== 'regular' && s.glyphCount > 0) && (() => {
+                      const donor = [...retrieval.detectedStyles]
+                        .filter((s) => s.variant !== 'regular' && s.glyphCount > 0)
+                        .sort((a, b) => b.glyphCount - a.glyphCount)[0];
+                      return donor ? (
+                        <button
+                          type="button"
+                          disabled={synthesizing}
+                          onClick={() => handleDeriveRegularFromStyle(donor.variant)}
+                          className="h-7 px-2.5 text-[11px] font-medium rounded-md border border-[#BFDBFE] bg-[#EFF6FF] hover:bg-[#DBEAFE] text-[#1D4ED8] transition-colors whitespace-nowrap"
+                        >
+                          Derive Regular from {donor.label} ({donor.glyphCount})
+                        </button>
+                      ) : null;
+                    })()}
                 </div>
                 <span className="text-[11px] text-[#6B7280]">
                   Target stem:{' '}
@@ -974,6 +1098,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
                     {stats.pdfCount}
                     <span className="text-xs font-normal text-[#166534]/80 ml-1">
                       / {stats.total} glyphs
+                      {stats.extraPdfCount > 0 ? ` (+${stats.extraPdfCount} accented)` : ''}
                     </span>
                   </div>
                 </div>
@@ -1171,15 +1296,44 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
               )}
             </div>
 
-            {/* Live Hybrid Font Type Tester */}
-            <div className="bg-white border border-[#E2E5EC] rounded-xl p-5 space-y-2.5">
-              <div className="flex items-center justify-between">
+            {/* Live Hybrid Font Type Tester + Optical Thickness Adjustment */}
+            <div className="bg-white border border-[#E2E5EC] rounded-xl p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <span className="text-[11px] font-medium text-[#6B7280]">
                   Live Hybrid Font Preview (Compiled .OTF)
                 </span>
-                <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
-                  {stats.pdfCount + stats.aiCount} / {stats.total} active glyphs
-                </span>
+                <div className="flex items-center gap-3 flex-wrap">
+                  <label className="inline-flex items-center gap-2 text-[11px] text-[#4B5563]">
+                    <span>Stroke Thickness</span>
+                    <input
+                      type="range"
+                      min={-20}
+                      max={40}
+                      step={2}
+                      value={thicknessOffset}
+                      onChange={(e) => setThicknessOffset(Number(e.target.value))}
+                      aria-label="Adjust font vector stroke thickness"
+                      className="w-28 accent-[#1D4ED8] cursor-pointer"
+                    />
+                    <span className="font-mono text-[11px] tabular-nums text-[#111827] w-11 text-right">
+                      {thicknessOffset === 0
+                        ? '0u'
+                        : `${thicknessOffset > 0 ? '+' : ''}${thicknessOffset}u`}
+                    </span>
+                  </label>
+                  {thicknessOffset !== 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setThicknessOffset(0)}
+                      className="text-[11px] font-medium text-[#1D4ED8] hover:underline"
+                    >
+                      Reset
+                    </button>
+                  )}
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {stats.pdfCount + stats.aiCount} / {stats.total} active glyphs
+                  </span>
+                </div>
               </div>
               <input
                 type="text"

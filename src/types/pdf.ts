@@ -47,6 +47,8 @@ export interface TextStyle {
   customFontId?: string;
   /** Explicit recognized/selected display font family name (e.g. 'Garamond', 'Roboto', 'Calibri') */
   customFontFamily?: string;
+  /** Optional optical stroke thickness tweak in pt (0 = default, positive = thicker/heavier) */
+  strokeWeight?: number;
 }
 
 export interface PdfFontDescriptorInfo {
@@ -93,6 +95,10 @@ export interface CustomFontAsset {
   boundPdfFamilies: string[];
   bytes: Uint8Array;
   createdAt: number;
+  /** CSS/OpenType numeric weight (e.g. 400 for Regular, 700 for Bold) */
+  fontWeight?: number;
+  /** CSS/OpenType posture ('normal' or 'italic') */
+  fontStyle?: 'normal' | 'italic';
 }
 
 export interface SimilarFontSuggestion {

@@ -4,8 +4,14 @@ import {
   PDFPage,
   RGB,
   StandardFonts,
+  TextRenderingMode,
   degrees,
+  popGraphicsState,
+  pushGraphicsState,
   rgb,
+  setLineWidth,
+  setStrokingRgbColor,
+  setTextRenderingMode,
 } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import {
@@ -219,6 +225,16 @@ function drawTextBlockOnPdfPage(
   const lineStep = style.fontSize * style.lineHeight;
   let baselineY = pageHeight - block.y - style.fontSize * 0.86;
 
+  const strokePt = style.strokeWeight && style.strokeWeight > 0 ? style.strokeWeight : 0;
+  if (strokePt > 0) {
+    page.pushOperators(
+      pushGraphicsState(),
+      setTextRenderingMode(TextRenderingMode.FillAndOutline),
+      setLineWidth(strokePt),
+      setStrokingRgbColor(color.red, color.green, color.blue)
+    );
+  }
+
   lines.forEach((line, idx) => {
     const lineWidth = measureTextWithTracking(font, line, style.fontSize, style.letterSpacing);
     let lineX = block.x;
@@ -276,6 +292,10 @@ function drawTextBlockOnPdfPage(
 
     baselineY -= lineStep;
   });
+
+  if (strokePt > 0) {
+    page.pushOperators(popGraphicsState());
+  }
 }
 
 async function normalizeImageToPngBytes(dataUrl: string): Promise<{ bytes: Uint8Array; kind: 'png' | 'jpg' }> {

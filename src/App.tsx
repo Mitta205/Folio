@@ -29,6 +29,7 @@ import {
   buildDocumentFontAudit,
   ensureGoogleFontLoaded,
   registerCustomFontInBrowser,
+  unregisterCustomFontFamilyFromBrowser,
 } from './lib/fontRegistry';
 import { SAMPLE_PDF_CATALOG, generateSamplePdfBytes } from './lib/samplePdfs';
 import {
@@ -434,9 +435,16 @@ export default function App() {
     targetPdfFamily: string;
     fileName: string;
     bytes: Uint8Array;
+    faces?: Array<{
+      fileName: string;
+      bytes: Uint8Array;
+      fontWeight: number;
+      fontStyle: 'normal' | 'italic';
+    }>;
   }) => {
     const existing = await listCustomFonts();
     const targetLower = params.targetPdfFamily.toLowerCase();
+    const removedIds: string[] = [];
     for (const prev of existing) {
       if (
         prev.fileName.endsWith('-Hybrid.otf') &&
@@ -444,23 +452,47 @@ export default function App() {
           prev.boundPdfFamilies.some((bf) => bf.toLowerCase() === targetLower))
       ) {
         await deleteCustomFontFromDb(prev.id);
+        removedIds.push(prev.id);
       }
     }
 
-    const asset: CustomFontAsset = {
-      id: createId('fnt'),
-      familyName: params.familyName,
-      fileName: params.fileName,
-      boundPdfFamilies: Array.from(new Set([params.targetPdfFamily, params.familyName])),
-      bytes: params.bytes,
-      createdAt: Date.now(),
-    };
+    unregisterCustomFontFamilyFromBrowser(params.familyName, removedIds);
 
-    await registerCustomFontInBrowser(asset);
-    await saveCustomFontToDb(asset);
+    const facesToInstall =
+      params.faces && params.faces.length > 0
+        ? params.faces
+        : [
+            {
+              fileName: params.fileName,
+              bytes: params.bytes,
+              fontWeight: 400,
+              fontStyle: 'normal' as const,
+            },
+          ];
+
+    const boundFamilies = Array.from(new Set([params.targetPdfFamily, params.familyName]));
+    const now = Date.now();
+    for (let i = 0; i < facesToInstall.length; i++) {
+      const f = facesToInstall[i];
+      const asset: CustomFontAsset = {
+        id: createId('fnt'),
+        familyName: params.familyName,
+        fileName: f.fileName,
+        boundPdfFamilies: boundFamilies,
+        bytes: f.bytes,
+        createdAt: now + i,
+        fontWeight: f.fontWeight,
+        fontStyle: f.fontStyle,
+      };
+      await registerCustomFontInBrowser(asset);
+      await saveCustomFontToDb(asset);
+    }
+
     const updatedFonts = await listCustomFonts();
     setCustomFonts(updatedFonts);
-    pushToast(`Installed hybrid font "${params.fileName}" for ${params.targetPdfFamily}`, 'success');
+    const weightSummary =
+      facesToInstall.length > 1 ? `${facesToInstall.length} styles (Regular, Bold, Italic)` : params.fileName;
+    pushToast(`Installed hybrid font family for ${params.targetPdfFamily} (${weightSummary})`, 'success');
   };
 
   const handleLoadCustomFontDemoPdf = async () => {

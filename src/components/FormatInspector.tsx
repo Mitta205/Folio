@@ -305,9 +305,23 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
               )}
               {customFonts.length > 0 && (
                 <optgroup label="Uploaded Custom Fonts (Embedded)">
-                  {customFonts.map((cf) => (
+                  {Array.from(
+                    customFonts
+                      .reduce((acc, cf) => {
+                        const key = cf.familyName.toLowerCase();
+                        const existing = acc.get(key);
+                        if (
+                          !existing ||
+                          ((cf.fontWeight ?? 400) < 600 && cf.fontStyle !== 'italic')
+                        ) {
+                          acc.set(key, cf);
+                        }
+                        return acc;
+                      }, new Map<string, CustomFontAsset>())
+                      .values()
+                  ).map((cf) => (
                     <option key={cf.id} value={`custom:${cf.id}`}>
-                      {cf.familyName} (TTF/OTF)
+                      {cf.familyName} (Embedded Font)
                     </option>
                   ))}
                 </optgroup>
@@ -390,6 +404,38 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
                 })}
               </div>
             </div>
+          </div>
+
+          {/* Fine-Tune Optical Stroke Thickness */}
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-[11px] text-[#4B5563]">Stroke Thickness</label>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                  {(s.strokeWeight ?? 0) > 0 ? `+${(s.strokeWeight ?? 0).toFixed(2)}pt` : 'Default'}
+                </span>
+                {(s.strokeWeight ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => updateStyle({ strokeWeight: 0 })}
+                    className="text-[10px] font-medium text-[#1D4ED8] hover:underline"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1.5}
+              step={0.05}
+              value={s.strokeWeight ?? 0}
+              onChange={(e) => updateStyle({ strokeWeight: parseFloat(e.target.value) }, false)}
+              onPointerUp={() => updateStyle({ strokeWeight: s.strokeWeight ?? 0 }, true)}
+              aria-label="Adjust text stroke thickness"
+              className="w-full accent-[#1D4ED8] cursor-pointer h-1.5"
+            />
           </div>
 
           {/* Text Color + Eyedropper */}

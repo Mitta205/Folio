@@ -942,15 +942,49 @@ export function isSystemFontInstalled(familyName: string): boolean {
 }
 
 /**
- * Registers an uploaded TTF/OTF font asset into the browser's FontFaceSet so
- * live inline text editing immediately renders in the exact uploaded font.
+ * Removes any previously registered browser FontFace instances for a family so
+ * updated hybrid fonts (e.g., after adjusting stroke thickness) render immediately.
+ */
+export function unregisterCustomFontFamilyFromBrowser(
+  familyName: string,
+  assetIdsToClear: string[] = []
+): void {
+  for (const id of assetIdsToClear) {
+    registeredCustomFontIds.delete(id);
+  }
+  if (typeof document === 'undefined' || !document.fonts) return;
+  const targetLower = familyName.replace(/^["']|["']$/g, '').toLowerCase();
+  const toRemove: FontFace[] = [];
+  document.fonts.forEach((face) => {
+    const faceFam = face.family.replace(/^["']|["']$/g, '').toLowerCase();
+    if (faceFam === targetLower) {
+      toRemove.push(face);
+    }
+  });
+  for (const face of toRemove) {
+    try {
+      document.fonts.delete(face);
+    } catch {
+      // Ignore FontFaceSet deletion errors
+    }
+  }
+}
+
+/**
+ * Registers an uploaded TTF/OTF font asset into the browser's FontFaceSet with
+ * explicit weight and style descriptors so Regular, Bold, Italic, and Bold Italic
+ * variants render accurately during live inline text editing.
  */
 export async function registerCustomFontInBrowser(asset: CustomFontAsset): Promise<void> {
   if (typeof FontFace === 'undefined' || registeredCustomFontIds.has(asset.id)) return;
   try {
     const copy = new Uint8Array(asset.bytes.byteLength);
     copy.set(asset.bytes);
-    const face = new FontFace(asset.familyName, copy.buffer);
+    const descriptors: FontFaceDescriptors = {
+      weight: asset.fontWeight ? String(asset.fontWeight) : '400',
+      style: asset.fontStyle || 'normal',
+    };
+    const face = new FontFace(asset.familyName, copy.buffer, descriptors);
     await face.load();
     document.fonts.add(face);
     registeredCustomFontIds.add(asset.id);
@@ -1173,24 +1207,51 @@ export function resolveBlockCssFont(
 }
 
 /**
- * Finds the custom font asset (if any) that should be embedded via fontkit
- * when exporting a given TextBlock into a vector PDF.
+ * Finds the custom font asset (if any) matching the block's font family AND bold/italic style
+ * that should be embedded via fontkit when exporting a given TextBlock into a vector PDF.
  */
 export function findCustomFontForBlock(
   block: TextBlock,
   customFonts: CustomFontAsset[]
 ): CustomFontAsset | null {
+  const wantBold = Boolean(block.style.bold);
+  const wantItalic = Boolean(block.style.italic);
+
+  const pickBestVariant = (candidates: CustomFontAsset[]): CustomFontAsset | null => {
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+    let best = candidates[0];
+    let bestScore = -1;
+    for (const cf of candidates) {
+      const isBold = (cf.fontWeight ?? 400) >= 600;
+      const isItalic = cf.fontStyle === 'italic';
+      let score = 0;
+      if (isBold === wantBold) score += 4;
+      if (isItalic === wantItalic) score += 2;
+      if (cf.id === block.style.customFontId) score += 1;
+      if (score > bestScore) {
+        bestScore = score;
+        best = cf;
+      }
+    }
+    return best;
+  };
+
   if (block.style.customFontId) {
     const explicit = customFonts.find((f) => f.id === block.style.customFontId);
-    if (explicit) return explicit;
+    if (explicit) {
+      const famLower = explicit.familyName.toLowerCase();
+      const sameFamily = customFonts.filter((f) => f.familyName.toLowerCase() === famLower);
+      return pickBestVariant(sameFamily) || explicit;
+    }
   }
+
   const family = (block.style.customFontFamily || block.detectedFontFamily || '').toLowerCase();
   if (!family) return null;
-  return (
-    customFonts.find(
-      (cf) =>
-        cf.familyName.toLowerCase() === family ||
-        cf.boundPdfFamilies.some((bf) => bf.toLowerCase() === family)
-    ) || null
+  const matching = customFonts.filter(
+    (cf) =>
+      cf.familyName.toLowerCase() === family ||
+      cf.boundPdfFamilies.some((bf) => bf.toLowerCase() === family)
   );
+  return pickBestVariant(matching);
 }
