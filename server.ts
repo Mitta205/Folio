@@ -831,6 +831,312 @@ Never invent blockIds that were not provided in the context. Only include blocks
     }
   });
 
+  // --- AI Missing-Glyph Vector Synthesis Endpoint (OpenRouter + Built-in Fallback) ---
+  app.post('/api/assistant/synthesize-glyphs', async (req: Request, res: Response) => {
+    if (!verifySameOriginOrBearer(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
+
+    const body = req.body as {
+      provider?: 'openrouter' | 'builtin';
+      model?: string;
+      fontName?: string;
+      targetStyle?: 'regular' | 'bold' | 'italic' | 'boldItalic';
+      referenceStyle?: 'regular' | 'bold' | 'italic' | 'boldItalic';
+      targetStemWidth?: number;
+      descriptor?: {
+        isSerif?: boolean;
+        isMonospace?: boolean;
+        isScript?: boolean;
+        isItalic?: boolean;
+        fontWeight?: number;
+      };
+      metrics?: {
+        unitsPerEm?: number;
+        ascender?: number;
+        descender?: number;
+        capHeight?: number;
+        xHeight?: number;
+        avgAdvanceWidth?: number;
+      };
+      referenceGlyphs?: Array<{ char?: string; advanceWidth?: number; path?: string }>;
+      missingChars?: string[];
+    };
+
+    const fontName =
+      typeof body?.fontName === 'string' && body.fontName.trim()
+        ? body.fontName.trim().slice(0, 120)
+        : 'CustomFont';
+
+    const targetStyle =
+      body?.targetStyle === 'bold' ||
+      body?.targetStyle === 'italic' ||
+      body?.targetStyle === 'boldItalic'
+        ? body.targetStyle
+        : 'regular';
+
+    const referenceStyle =
+      body?.referenceStyle === 'bold' ||
+      body?.referenceStyle === 'italic' ||
+      body?.referenceStyle === 'boldItalic'
+        ? body.referenceStyle
+        : 'regular';
+
+    const targetStemWidth =
+      typeof body?.targetStemWidth === 'number' && Number.isFinite(body.targetStemWidth)
+        ? Math.max(50, Math.min(180, Math.round(body.targetStemWidth)))
+        : targetStyle === 'bold' || targetStyle === 'boldItalic'
+        ? 135
+        : 86;
+
+    const missingChars = Array.isArray(body?.missingChars)
+      ? Array.from(
+          new Set(
+            body.missingChars
+              .filter((c): c is string => typeof c === 'string' && c.length === 1)
+              .filter((c) => c.charCodeAt(0) >= 33 && c.charCodeAt(0) <= 126)
+          )
+        ).slice(0, 24)
+      : [];
+
+    if (missingChars.length === 0) {
+      res.status(400).json({ error: 'No valid missing characters provided.' });
+      return;
+    }
+
+    const referenceGlyphs = Array.isArray(body?.referenceGlyphs)
+      ? body.referenceGlyphs
+          .filter(
+            (g): g is { char: string; advanceWidth: number; path: string } =>
+              Boolean(g) &&
+              typeof g.char === 'string' &&
+              g.char.length === 1 &&
+              typeof g.path === 'string' &&
+              g.path.trim().length > 4
+          )
+          .slice(0, 12)
+          .map((g) => ({
+            char: g.char,
+            advanceWidth: Math.max(160, Math.min(1300, Math.round(Number(g.advanceWidth) || 560))),
+            path: g.path.slice(0, 1200),
+          }))
+      : [];
+
+    const m = body?.metrics || {};
+    const ascender = Math.max(650, Math.min(950, Math.round(Number(m.ascender) || 800)));
+    const descender = Math.min(-120, Math.max(-350, Math.round(Number(m.descender) || -200)));
+    const capHeight = Math.max(550, Math.min(820, Math.round(Number(m.capHeight) || 700)));
+    const xHeight = Math.max(380, Math.min(620, Math.round(Number(m.xHeight) || 510)));
+    const avgAdvanceWidth = Math.max(
+      260,
+      Math.min(1000, Math.round(Number(m.avgAdvanceWidth) || 560))
+    );
+
+    const styleNotes: string[] = [];
+    if (body?.descriptor?.isSerif) styleNotes.push('serif');
+    else if (body?.descriptor?.isMonospace) styleNotes.push('monospace');
+    else if (body?.descriptor?.isScript) styleNotes.push('script/handwritten');
+    else styleNotes.push('sans-serif');
+
+    const targetStyleLabel =
+      targetStyle === 'regular'
+        ? 'Standard Regular (Unformatted: weight 400, strictly upright 0 deg slant, NOT bold, NOT italic)'
+        : targetStyle === 'bold'
+        ? 'Bold (weight 700, strictly upright 0 deg slant, NOT italic)'
+        : targetStyle === 'italic'
+        ? 'Italic (weight 400, regular non-bold stroke thickness, slanted ~10-12 deg)'
+        : 'Bold Italic (weight 700, slanted ~10-12 deg)';
+
+    styleNotes.push(targetStyleLabel);
+
+    const referenceNormalizationRule =
+      referenceGlyphs.length === 0
+        ? `No embedded reference vectors available. Design clean, harmonious ${targetStyleLabel} contours with uniform vertical stem thickness of ~${targetStemWidth} units across EVERY glyph.`
+        : referenceStyle !== targetStyle
+        ? `IMPORTANT STYLE NORMALIZATION: The extracted PDF reference glyphs below come from a "${referenceStyle}" subset in the PDF, NOT "${targetStyle}". Preserve the typeface's design DNA (proportions, aperture, serifs/terminals, curves), but NORMALIZE EVERY synthesized glyph strictly to ${targetStyleLabel} with a UNIFORM vertical stem width of ~${targetStemWidth} units (do NOT copy bold heaviness or italic slant if targeting Standard Regular!).`
+        : `All extracted reference glyphs below are verified "${referenceStyle}" glyphs from the PDF. Match their exact vertical stem thickness (~${targetStemWidth} units), stroke contrast, corner geometry, terminals, and sidebearings uniformly across EVERY glyph. NEVER mix bold and regular stroke weights.`;
+
+    const referenceBlock =
+      referenceGlyphs.length > 0
+        ? referenceGlyphs
+            .map((g) => `Char "${g.char}" (advanceWidth=${g.advanceWidth}): ${g.path}`)
+            .join('\n')
+        : 'No embedded reference vectors available - design clean, harmonious contours matching the font name and classification.';
+
+    const systemInstruction = `You are a master OpenType typeface designer synthesizing vector glyph outlines.
+Coordinate system & formatting rules (CRITICAL):
+- unitsPerEm = 1000. Y-axis points UPWARD!
+- Baseline is y = 0.
+- Uppercase letters sit from y = 0 up to y = ${capHeight} (round overshoot -12 to ${capHeight + 12}).
+- Lowercase x-height is y = ${xHeight}, ascenders reach y = ${ascender - 60}, descenders drop to y = ${descender}.
+- TARGET FORMATTING STYLE: ${targetStyleLabel}.
+- STRICT WEIGHT CONSISTENCY: Maintain ONE consistent vertical stem thickness of ~${targetStemWidth} units (+/- 8 units) across ALL uppercase letters, lowercase letters, digits, and signs. NEVER output bold/thick strokes on some characters and thin/regular strokes on others.
+- ${referenceNormalizationRule}
+- Every glyph MUST be a CLOSED FILLED OUTLINE (never single-stroke skeleton lines!) using ONLY commands: M x y, L x y, Q cx cy x y, C c1x c1y c2x c2y x y, Z.
+- For letters with enclosed holes/counters (like B, D, O, P, Q, R, a, b, d, e, g, o, p, q, 0, 4, 6, 8, 9, @, %, &), include BOTH outer contour (Z) AND inner counter contour (Z) with opposite winding direction so counters render transparently.
+- Return ONLY a valid JSON object:
+  { "glyphs": [ { "char": "X", "advanceWidth": 560, "path": "M... Z" } ] }
+- Include EVERY requested character exactly once.`;
+
+    const userPrompt = `Font Name: "${fontName}"
+Target Formatting Style: ${targetStyleLabel}
+Target Vertical Stem Thickness: ~${targetStemWidth} units (out of 1000 UPM)
+Classification: ${styleNotes.join(', ')}
+Metrics: unitsPerEm=1000, ascender=${ascender}, descender=${descender}, capHeight=${capHeight}, xHeight=${xHeight}, avgAdvanceWidth=${avgAdvanceWidth}
+
+Extracted Reference Glyphs from PDF (detected source style: ${referenceStyle}):
+${referenceBlock}
+
+Synthesize matching, uniform-weight ${targetStyleLabel} filled vector glyph outlines for these ${missingChars.length} missing characters:
+${missingChars.map((c) => JSON.stringify(c)).join(', ')}`;
+
+    const sanitizeSynthesizedGlyphs = (
+      rawList: unknown
+    ): Array<{ char: string; advanceWidth: number; path: string }> => {
+      if (!Array.isArray(rawList)) return [];
+      const wanted = new Set(missingChars);
+      const out: Array<{ char: string; advanceWidth: number; path: string }> = [];
+      const seen = new Set<string>();
+
+      for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const ch = typeof rec.char === 'string' ? rec.char : '';
+        if (!wanted.has(ch) || seen.has(ch)) continue;
+        const rawPath = typeof rec.path === 'string' ? rec.path.trim() : '';
+        // Strip any disallowed SVG commands/characters strictly
+        const safePath = rawPath.replace(/[^MLQCZmlqcz0-9.,\-+\s]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!safePath || !/[Mm]/.test(safePath) || safePath.length < 8) continue;
+        const adv = Math.max(
+          160,
+          Math.min(1300, Math.round(Number(rec.advanceWidth) || avgAdvanceWidth))
+        );
+        seen.add(ch);
+        out.push({ char: ch, advanceWidth: adv, path: safePath });
+      }
+      return out;
+    };
+
+    const requestedProvider = body.provider === 'openrouter' ? 'openrouter' : 'builtin';
+    const orAuth = resolveOpenRouterKey(req);
+
+    try {
+      if (requestedProvider === 'openrouter') {
+        if (!orAuth) {
+          res.status(401).json({
+            error:
+              'OpenRouter is not connected. Click "Connect OpenRouter" or switch to the Built-in Model.',
+          });
+          return;
+        }
+
+        const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+        const chosenModel =
+          requestedModel && OPENROUTER_MODEL_ID_REGEX.test(requestedModel)
+            ? requestedModel
+            : 'anthropic/claude-sonnet-5.5';
+
+        const safeReferer = getBaseAppUrl(req).replace(/[^\x20-\x7E]/g, '');
+
+        const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${orAuth.key}`,
+            'HTTP-Referer': safeReferer,
+            'X-Title': 'Folio PDF Studio - Font Forge',
+          },
+          body: JSON.stringify({
+            model: chosenModel,
+            temperature: 0.2,
+            response_format: { type: 'json_object' },
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: userPrompt },
+            ],
+          }),
+        });
+
+        const orJson = (await orRes.json().catch(() => ({}))) as {
+          choices?: Array<{ message?: { content?: string } }>;
+          error?: { message?: string };
+        };
+
+        if (!orRes.ok) {
+          res.status(orRes.status).json({
+            error: orJson.error?.message || `OpenRouter request failed (${orRes.status}).`,
+          });
+          return;
+        }
+
+        const rawText = orJson.choices?.[0]?.message?.content?.trim() || '';
+        const parsed = extractJsonObject(rawText);
+        const glyphs = sanitizeSynthesizedGlyphs(parsed?.glyphs);
+
+        res.json({
+          providerUsed: 'openrouter',
+          modelUsed: chosenModel,
+          glyphs,
+        });
+        return;
+      }
+
+      // Built-in fallback (Gemini 4 Hydrogen)
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          error:
+            'Built-in model is not available. Connect your OpenRouter account to synthesize missing glyphs.',
+        });
+        return;
+      }
+
+      const model = 'gemini-4-hydrogen';
+      const response = await ai.models.generateContent({
+        model,
+        contents: userPrompt,
+        config: {
+          systemInstruction,
+          temperature: 0.2,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              glyphs: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    char: { type: Type.STRING },
+                    advanceWidth: { type: Type.NUMBER },
+                    path: { type: Type.STRING },
+                  },
+                  required: ['char', 'advanceWidth', 'path'],
+                },
+              },
+            },
+            required: ['glyphs'],
+          },
+        },
+      });
+
+      const rawText = (response.text || '').trim();
+      const parsed = extractJsonObject(rawText);
+      const glyphs = sanitizeSynthesizedGlyphs(parsed?.glyphs);
+
+      res.json({
+        providerUsed: 'builtin',
+        modelUsed: model,
+        glyphs,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Glyph synthesis request failed unexpectedly.';
+      res.status(500).json({ error: message });
+    }
+  });
+
   // --- Mount Vite Dev Middleware or Production Static Assets ---
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

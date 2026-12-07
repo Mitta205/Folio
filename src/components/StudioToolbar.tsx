@@ -82,7 +82,7 @@ export const StudioToolbar: React.FC<StudioToolbarProps> = ({
   onOpenSignatureModal,
   onTriggerImageUpload,
 }) => {
-  if (mode === 'organize') return null;
+  if (mode === 'organize' || mode === 'fonts') return null;
 
   const editTools: ToolButtonDef[] = [
     { id: 'editText', label: 'Edit Text', icon: FileEdit },

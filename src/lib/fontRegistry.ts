@@ -687,7 +687,7 @@ export function parsePdfFontName(
   preferredFamilyName?: string
 ): ParsedPdfFont {
   const rawClean = (rawFontName || '').trim();
-  const withoutSubset = rawClean.replace(/^[A-Z]{6}\+/, '');
+  const withoutSubset = rawClean.replace(/^[A-Z]{6}\+/, '').replace(/-\d{4,6}$/, '');
   const combinedForFlags = `${withoutSubset} ${preferredFamilyName || ''} ${
     styleFontFamily || ''
   }`.toLowerCase();

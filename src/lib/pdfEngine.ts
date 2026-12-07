@@ -40,6 +40,7 @@ export function getPdfJsDocument(
   const loadingTask = pdfjsLib.getDocument({
     data: copy,
     useSystemFonts: true,
+    fontExtraProperties: true,
   });
 
   const promise = loadingTask.promise.catch((err) => {

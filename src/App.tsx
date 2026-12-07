@@ -55,7 +55,9 @@ import { FormatInspector } from './components/FormatInspector';
 import { AssistantPanel } from './components/AssistantPanel';
 import { SignatureModal } from './components/SignatureModal';
 import { OrganizePagesView } from './components/OrganizePagesView';
+import { MissingFontsWorkspace } from './components/MissingFontsWorkspace';
 import { FindReplaceBar } from './components/FindReplaceBar';
+import { generateCustomFontDemoPdfBytes } from './lib/fontForgeEngine';
 
 const MAX_HISTORY = 40;
 
@@ -425,6 +427,53 @@ export default function App() {
     await deleteCustomFontFromDb(fontId);
     setCustomFonts(await listCustomFonts());
     pushToast('Removed uploaded font', 'info');
+  };
+
+  const handleInstallHybridFont = async (params: {
+    familyName: string;
+    targetPdfFamily: string;
+    fileName: string;
+    bytes: Uint8Array;
+  }) => {
+    const existing = await listCustomFonts();
+    const targetLower = params.targetPdfFamily.toLowerCase();
+    for (const prev of existing) {
+      if (
+        prev.fileName.endsWith('-Hybrid.otf') &&
+        (prev.familyName.toLowerCase() === targetLower ||
+          prev.boundPdfFamilies.some((bf) => bf.toLowerCase() === targetLower))
+      ) {
+        await deleteCustomFontFromDb(prev.id);
+      }
+    }
+
+    const asset: CustomFontAsset = {
+      id: createId('fnt'),
+      familyName: params.familyName,
+      fileName: params.fileName,
+      boundPdfFamilies: Array.from(new Set([params.targetPdfFamily, params.familyName])),
+      bytes: params.bytes,
+      createdAt: Date.now(),
+    };
+
+    await registerCustomFontInBrowser(asset);
+    await saveCustomFontToDb(asset);
+    const updatedFonts = await listCustomFonts();
+    setCustomFonts(updatedFonts);
+    pushToast(`Installed hybrid font "${params.fileName}" for ${params.targetPdfFamily}`, 'success');
+  };
+
+  const handleLoadCustomFontDemoPdf = async () => {
+    try {
+      const bytes = await generateCustomFontDemoPdfBytes();
+      const built = await createDocumentFromPdfBytes(bytes, 'Meridian Brand Guidelines (Custom Font)');
+      activateDocument(built);
+      await saveDocumentToDb(built);
+      await refreshRecentSummaries();
+      pushToast('Loaded demo PDF with embedded custom font subset (MeridianBrand)', 'success');
+    } catch {
+      pushToast('Could not generate custom-font demo PDF', 'error');
+    }
   };
 
   // Debounced IndexedDB Auto-Save whenever document changes
@@ -1533,6 +1582,13 @@ export default function App() {
               { id: 'annotate', label: 'Annotate' },
               { id: 'insert', label: 'Sign & Insert' },
               { id: 'organize', label: 'Organize Pages' },
+              {
+                id: 'fonts',
+                label:
+                  fontAudit.filter((f) => f.status === 'missing').length > 0
+                    ? `Missing Fonts (${fontAudit.filter((f) => f.status === 'missing').length})`
+                    : 'Missing Fonts',
+              },
             ] as Array<{ id: StudioMode; label: string }>
           ).map((item) => {
             const active = mode === item.id;
@@ -1622,6 +1678,23 @@ export default function App() {
               setMode('edit');
               setActiveTool('editText');
               window.setTimeout(() => scrollToPage(pageId), 60);
+            }}
+          />
+        ) : mode === 'fonts' ? (
+          <MissingFontsWorkspace
+            doc={doc}
+            fontAudit={fontAudit}
+            customFonts={customFonts}
+            assistantStatus={assistantStatus}
+            openrouterSessionToken={openrouterSessionToken}
+            onConnectOpenRouter={handleConnectOpenRouter}
+            onInstallHybridFont={handleInstallHybridFont}
+            onUploadFontForFamily={triggerUploadFont}
+            onLoadCustomFontDemoPdf={handleLoadCustomFontDemoPdf}
+            onTriggerOpenPdf={() => openPdfInputRef.current?.click()}
+            onReturnToEditor={() => {
+              setMode('edit');
+              setActiveTool('editText');
             }}
           />
         ) : (

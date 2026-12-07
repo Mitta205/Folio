@@ -370,6 +370,27 @@ function collectFontsFromResources(
   }
 }
 
+function collectPageResourcesWithInheritance(
+  pdfDoc: PDFDocument,
+  pageNode: PDFDict,
+  out: RawPdfFontRecord[]
+): void {
+  const ctx = pdfDoc.context;
+  const visitedDicts = new Set<PDFDict>();
+  let current: PDFDict | undefined = pageNode;
+  const visitedNodes = new Set<PDFDict>();
+
+  while (current && !visitedNodes.has(current)) {
+    visitedNodes.add(current);
+    const res = ctx.lookup(current.get(PDFName.of('Resources')));
+    if (res instanceof PDFDict) {
+      collectFontsFromResources(pdfDoc, res, out, visitedDicts);
+    }
+    const parent: unknown = ctx.lookup(current.get(PDFName.of('Parent')));
+    current = parent instanceof PDFDict ? parent : undefined;
+  }
+}
+
 async function parseAllPageFontsForSource(
   bytes: Uint8Array
 ): Promise<Map<number, RawPdfFontRecord[]>> {
@@ -384,10 +405,7 @@ async function parseAllPageFontsForSource(
     for (let i = 0; i < pages.length; i++) {
       const page = pages[i];
       const pageRecords: RawPdfFontRecord[] = [];
-      const res = page.node.Resources();
-      if (res instanceof PDFDict) {
-        collectFontsFromResources(pdfDoc, res, pageRecords, new Set());
-      }
+      collectPageResourcesWithInheritance(pdfDoc, page.node, pageRecords);
       result.set(i + 1, pageRecords);
     }
   } catch {
@@ -427,28 +445,46 @@ export function matchRawPdfFontRecord(
   if (pageFonts.length === 0) return null;
 
   const cleanJs = (pdfJsName || '').trim();
-  const strippedJs = cleanJs.replace(/^[A-Z]{6}\+/, '');
+  const strippedJs = cleanJs.replace(/^[A-Z]{6}\+/, '').replace(/-\d{4,6}$/, '');
   const lowerJs = cleanJs.toLowerCase();
   const lowerStripped = strippedJs.toLowerCase();
 
   // 1. Exact /BaseFont or /FontName match
   if (cleanJs && !isObfuscatedName(cleanJs)) {
-    const exact = pageFonts.find(
-      (f) =>
-        f.baseFont.toLowerCase() === lowerJs ||
-        f.strippedBaseFont.toLowerCase() === lowerStripped ||
-        (f.truePostScriptName &&
-          f.truePostScriptName.replace(/^[A-Z]{6}\+/, '').toLowerCase() === lowerStripped)
-    );
+    const exact = pageFonts.find((f) => {
+      const fBase = f.baseFont.toLowerCase();
+      const fStripped = f.strippedBaseFont.replace(/-\d{4,6}$/, '').toLowerCase();
+      const fPs = f.truePostScriptName
+        ? f.truePostScriptName.replace(/^[A-Z]{6}\+/, '').replace(/-\d{4,6}$/, '').toLowerCase()
+        : '';
+      return (
+        fBase === lowerJs ||
+        fStripped === lowerStripped ||
+        (fPs.length > 0 && fPs === lowerStripped)
+      );
+    });
     if (exact) return exact;
 
-    // 2. Partial normalized match (handles differences in subset prefix or hyphen/comma)
+    // 2. Partial normalized match (handles differences in subset prefix, numeric ID, or hyphen/comma)
     const compactJs = lowerStripped.replace(/[^a-z0-9]/g, '');
     if (compactJs.length >= 3) {
       const fuzzy = pageFonts.find((f) => {
-        const c1 = f.strippedBaseFont.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const c1 = f.strippedBaseFont
+          .replace(/-\d{4,6}$/, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '');
         const c2 = (f.trueFamilyName || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-        return c1 === compactJs || (c2.length >= 3 && compactJs.startsWith(c2));
+        const c3 = (f.truePostScriptName || '')
+          .replace(/^[A-Z]{6}\+/, '')
+          .replace(/-\d{4,6}$/, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '');
+        return (
+          c1 === compactJs ||
+          (c3.length >= 3 && c3 === compactJs) ||
+          (c1.length >= 4 && (compactJs.startsWith(c1) || c1.startsWith(compactJs))) ||
+          (c2.length >= 3 && (compactJs.startsWith(c2) || c2.startsWith(compactJs)))
+        );
       });
       if (fuzzy) return fuzzy;
     }

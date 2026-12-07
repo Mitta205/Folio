@@ -1,4 +1,4 @@
-export type StudioMode = 'edit' | 'annotate' | 'insert' | 'organize';
+export type StudioMode = 'edit' | 'annotate' | 'insert' | 'organize' | 'fonts';
 
 export type ToolType =
   | 'select'
