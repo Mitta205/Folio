@@ -1,0 +1,6 @@
+{
+  "name": "Folio",
+  "description": "A crisp light-studio desktop PDF editor with Acrobat-grade inline text editing, paragraph reflow, annotations, signatures, and full page organization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

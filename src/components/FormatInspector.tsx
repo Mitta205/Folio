@@ -1,0 +1,943 @@
+import React from 'react';
+import {
+  AlignCenter,
+  AlignJustify,
+  AlignLeft,
+  AlignRight,
+  Bold,
+  Copy,
+  Download,
+  FilePlus2,
+  FolderPlus,
+  Italic,
+  Minus,
+  Pipette,
+  Plus,
+  RotateCcw,
+  Strikethrough,
+  Trash2,
+  Underline,
+} from 'lucide-react';
+import {
+  OverlayItem,
+  PageDescriptor,
+  PdfFontFamily,
+  SelectionTarget,
+  StudioDocument,
+  TextAlign,
+  TextBlock,
+  TextStyle,
+  ToolType,
+} from '../types/pdf';
+import { ActiveToolDefaults } from './PdfPageCanvas';
+
+interface FormatInspectorProps {
+  doc: StudioDocument;
+  activePage: PageDescriptor | null;
+  selection: SelectionTarget | null;
+  activeTool: ToolType;
+  toolDefaults: ActiveToolDefaults;
+  eyedropperActive: boolean;
+  onToggleEyedropper: () => void;
+  onUpdateToolDefaults: (patch: Partial<ActiveToolDefaults>) => void;
+  onUpdateTextBlock: (
+    pageId: string,
+    blockId: string,
+    patch: Partial<TextBlock>,
+    recordHistory?: boolean
+  ) => void;
+  onRevertTextBlock: (pageId: string, blockId: string) => void;
+  onDuplicateTextBlock: (pageId: string, blockId: string) => void;
+  onDeleteTextBlock: (pageId: string, blockId: string) => void;
+  onUpdateOverlay: (
+    pageId: string,
+    overlayId: string,
+    patch: Partial<OverlayItem>,
+    recordHistory?: boolean
+  ) => void;
+  onDeleteOverlay: (pageId: string, overlayId: string) => void;
+  onInsertBlankPage: () => void;
+  onTriggerMergePdf: () => void;
+  onExportPdf: () => void;
+}
+
+const INK_SWATCHES = ['#111827', '#1E3A8A', '#1D4ED8', '#374151', '#0F766E', '#B91C1C', '#FFFFFF'];
+const MARKUP_SWATCHES = ['#FACC15', '#4ADE80', '#38BDF8', '#FB7185', '#C084FC'];
+const SHAPE_FILL_SWATCHES = ['transparent', '#EFF6FF', '#FEF9C3', '#F1F5F9', '#FEE2E2', '#FFFFFF'];
+
+export const FormatInspector: React.FC<FormatInspectorProps> = ({
+  doc,
+  activePage,
+  selection,
+  activeTool,
+  toolDefaults,
+  eyedropperActive,
+  onToggleEyedropper,
+  onUpdateToolDefaults,
+  onUpdateTextBlock,
+  onRevertTextBlock,
+  onDuplicateTextBlock,
+  onDeleteTextBlock,
+  onUpdateOverlay,
+  onDeleteOverlay,
+  onInsertBlankPage,
+  onTriggerMergePdf,
+  onExportPdf,
+}) => {
+  const selectedPage = selection ? doc.pages.find((p) => p.id === selection.pageId) || null : null;
+  const selectedBlock =
+    selection?.kind === 'textBlock' && selectedPage
+      ? selectedPage.textBlocks.find((b) => b.id === selection.itemId) || null
+      : null;
+  const selectedOverlay =
+    selection?.kind === 'overlay' && selectedPage
+      ? selectedPage.overlays.find((o) => o.id === selection.itemId) || null
+      : null;
+
+  const updateStyle = (patch: Partial<TextStyle>, recordHistory = true) => {
+    if (!selectedPage || !selectedBlock) return;
+    onUpdateTextBlock(
+      selectedPage.id,
+      selectedBlock.id,
+      {
+        style: { ...selectedBlock.style, ...patch },
+        isModified: true,
+      },
+      recordHistory
+    );
+  };
+
+  // --- TEXT BLOCK INSPECTOR ---
+  if (selectedBlock && selectedPage) {
+    const s = selectedBlock.style;
+    const bgMode =
+      s.backgroundColor === 'auto'
+        ? 'auto'
+        : s.backgroundColor === 'transparent'
+        ? 'transparent'
+        : 'custom';
+
+    return (
+      <aside className="w-[276px] shrink-0 bg-white border-l border-[#E2E5EC] flex flex-col h-full overflow-y-auto studio-scroll">
+        <div className="px-4 py-3.5 border-b border-[#E2E5EC]">
+          <h2 className="font-display text-[13px] font-semibold text-[#111827]">
+            Text Formatting
+          </h2>
+          <p className="text-[11px] text-[#6B7280] mt-0.5">
+            {selectedBlock.isOriginal ? 'Original PDF block' : 'Added text frame'}
+            {selectedBlock.isModified ? ' · Modified' : ''}
+          </p>
+        </div>
+
+        {/* Typography */}
+        <div className="px-4 py-4 border-b border-[#E2E5EC] space-y-3.5">
+          <div className="text-[11px] font-medium text-[#6B7280]">Typography</div>
+
+          <div>
+            <label className="block text-[11px] text-[#4B5563] mb-1">Font Family</label>
+            <select
+              value={s.fontFamily}
+              onChange={(e) => updateStyle({ fontFamily: e.target.value as PdfFontFamily })}
+              className="w-full h-8 px-2.5 text-xs bg-[#F8F9FB] border border-[#E2E5EC] rounded-md text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
+            >
+              <option value="sans">Helvetica / Sans-Serif</option>
+              <option value="serif">Times / Editorial Serif</option>
+              <option value="mono">Courier / Monospace</option>
+            </select>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="block text-[11px] text-[#4B5563] mb-1">Size (pt)</label>
+              <div className="flex items-center h-8 bg-[#F8F9FB] border border-[#E2E5EC] rounded-md overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => updateStyle({ fontSize: Math.max(6, Math.round((s.fontSize - 1) * 10) / 10) })}
+                  className="w-7 h-full flex items-center justify-center text-[#4B5563] hover:bg-[#ECEFF4] transition-colors"
+                  aria-label="Decrease font size"
+                >
+                  <Minus className="w-3 h-3" />
+                </button>
+                <input
+                  type="number"
+                  min={6}
+                  max={144}
+                  step={0.5}
+                  value={s.fontSize}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (!Number.isNaN(val) && val >= 5 && val <= 144) {
+                      updateStyle({ fontSize: val });
+                    }
+                  }}
+                  className="w-full text-center text-xs font-mono tabular-nums bg-transparent text-[#111827] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => updateStyle({ fontSize: Math.min(144, Math.round((s.fontSize + 1) * 10) / 10) })}
+                  className="w-7 h-full flex items-center justify-center text-[#4B5563] hover:bg-[#ECEFF4] transition-colors"
+                  aria-label="Increase font size"
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[11px] text-[#4B5563] mb-1">Style</label>
+              <div className="grid grid-cols-4 h-8 bg-[#F8F9FB] border border-[#E2E5EC] rounded-md p-0.5 gap-0.5">
+                {[
+                  { key: 'bold', active: s.bold, icon: Bold, label: 'Bold' },
+                  { key: 'italic', active: s.italic, icon: Italic, label: 'Italic' },
+                  { key: 'underline', active: s.underline, icon: Underline, label: 'Underline' },
+                  {
+                    key: 'strikethrough',
+                    active: s.strikethrough,
+                    icon: Strikethrough,
+                    label: 'Strikethrough',
+                  },
+                ].map((btn) => {
+                  const Icon = btn.icon;
+                  return (
+                    <button
+                      key={btn.key}
+                      type="button"
+                      title={btn.label}
+                      onClick={() => updateStyle({ [btn.key]: !btn.active } as Partial<TextStyle>)}
+                      className={`flex items-center justify-center rounded transition-colors ${
+                        btn.active
+                          ? 'bg-[#1D4ED8] text-white'
+                          : 'text-[#4B5563] hover:bg-white hover:text-[#111827]'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Text Color + Eyedropper */}
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="text-[11px] text-[#4B5563]">Ink Color</label>
+              <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">{s.color}</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {INK_SWATCHES.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => updateStyle({ color: hex })}
+                  className={`w-5 h-5 rounded border transition-transform ${
+                    s.color.toUpperCase() === hex
+                      ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8] scale-110'
+                      : 'border-[#CBD5E1]'
+                  }`}
+                  style={{ backgroundColor: hex }}
+                  aria-label={`Set text color ${hex}`}
+                />
+              ))}
+              <label
+                title="Custom ink color"
+                className="w-6 h-6 rounded border border-[#E2E5EC] bg-[#F8F9FB] flex items-center justify-center cursor-pointer overflow-hidden relative ml-auto"
+              >
+                <input
+                  type="color"
+                  value={s.color}
+                  onChange={(e) => updateStyle({ color: e.target.value.toUpperCase() }, false)}
+                  onBlur={() => updateStyle({ color: s.color }, true)}
+                  className="opacity-0 absolute inset-0 cursor-pointer"
+                />
+                <span
+                  className="w-3.5 h-3.5 rounded-sm border border-black/15"
+                  style={{ backgroundColor: s.color }}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={onToggleEyedropper}
+                title="Sample color from PDF page"
+                className={`w-6 h-6 rounded border flex items-center justify-center transition-colors ${
+                  eyedropperActive
+                    ? 'bg-[#1D4ED8] text-white border-[#1D4ED8]'
+                    : 'bg-[#F8F9FB] text-[#4B5563] border-[#E2E5EC] hover:text-[#111827]'
+                }`}
+              >
+                <Pipette className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Paragraph & Reflow */}
+        <div className="px-4 py-4 border-b border-[#E2E5EC] space-y-3.5">
+          <div className="text-[11px] font-medium text-[#6B7280]">Paragraph & Reflow</div>
+
+          <div>
+            <label className="block text-[11px] text-[#4B5563] mb-1">Alignment</label>
+            <div className="grid grid-cols-4 h-8 bg-[#F8F9FB] border border-[#E2E5EC] rounded-md p-0.5 gap-0.5">
+              {(
+                [
+                  { id: 'left', icon: AlignLeft, label: 'Align left' },
+                  { id: 'center', icon: AlignCenter, label: 'Align center' },
+                  { id: 'right', icon: AlignRight, label: 'Align right' },
+                  { id: 'justify', icon: AlignJustify, label: 'Justify' },
+                ] as Array<{ id: TextAlign; icon: React.ComponentType<{ className?: string }>; label: string }>
+              ).map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    title={item.label}
+                    onClick={() => updateStyle({ align: item.id })}
+                    className={`flex items-center justify-center rounded transition-colors ${
+                      s.align === item.id
+                        ? 'bg-white text-[#1D4ED8] shadow-xs'
+                        : 'text-[#6B7280] hover:text-[#111827]'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-[11px] text-[#4B5563]">Line Spacing</label>
+              <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                {s.lineHeight.toFixed(2)}×
+              </span>
+            </div>
+            <input
+              type="range"
+              min={1.0}
+              max={2.2}
+              step={0.05}
+              value={s.lineHeight}
+              onChange={(e) => updateStyle({ lineHeight: parseFloat(e.target.value) }, false)}
+              onPointerUp={() => updateStyle({ lineHeight: s.lineHeight }, true)}
+              className="w-full accent-[#1D4ED8]"
+            />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between mb-1">
+              <label className="text-[11px] text-[#4B5563]">Letter Spacing</label>
+              <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                {s.letterSpacing.toFixed(1)} pt
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-1}
+              max={6}
+              step={0.2}
+              value={s.letterSpacing}
+              onChange={(e) => updateStyle({ letterSpacing: parseFloat(e.target.value) }, false)}
+              onPointerUp={() => updateStyle({ letterSpacing: s.letterSpacing }, true)}
+              className="w-full accent-[#1D4ED8]"
+            />
+          </div>
+        </div>
+
+        {/* Background Replacement Mask */}
+        <div className="px-4 py-4 border-b border-[#E2E5EC] space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-medium text-[#6B7280]">Background Match</span>
+            {selectedBlock.isOriginal && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-mono text-[#6B7280]">
+                <span
+                  className="w-2.5 h-2.5 rounded-xs border border-black/15"
+                  style={{ backgroundColor: s.sampledBackgroundColor }}
+                />
+                {s.sampledBackgroundColor}
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-3 h-8 bg-[#F8F9FB] border border-[#E2E5EC] rounded-md p-0.5 gap-0.5 text-[11px]">
+            {[
+              { id: 'auto', label: 'Auto' },
+              { id: 'transparent', label: 'None' },
+              { id: 'custom', label: 'Custom' },
+            ].map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => {
+                  if (m.id === 'auto') updateStyle({ backgroundColor: 'auto' });
+                  else if (m.id === 'transparent') updateStyle({ backgroundColor: 'transparent' });
+                  else updateStyle({ backgroundColor: s.sampledBackgroundColor || '#FFFFFF' });
+                }}
+                className={`rounded font-medium transition-colors whitespace-nowrap ${
+                  bgMode === m.id
+                    ? 'bg-white text-[#111827] shadow-xs'
+                    : 'text-[#6B7280] hover:text-[#111827]'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {bgMode === 'custom' && (
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] text-[#4B5563]">Patch Fill</span>
+              <input
+                type="color"
+                value={s.backgroundColor.startsWith('#') ? s.backgroundColor : '#FFFFFF'}
+                onChange={(e) => updateStyle({ backgroundColor: e.target.value.toUpperCase() })}
+                className="w-7 h-6 border border-[#E2E5EC] rounded cursor-pointer bg-white"
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Geometry & Actions */}
+        <div className="px-4 py-4 space-y-3">
+          <div className="grid grid-cols-2 gap-2 text-[11px]">
+            <div className="bg-[#F8F9FB] border border-[#E2E5EC] rounded-md px-2.5 py-1.5 flex items-center justify-between">
+              <span className="text-[#6B7280]">X</span>
+              <span className="font-mono tabular-nums text-[#111827]">
+                {Math.round(selectedBlock.x)} pt
+              </span>
+            </div>
+            <div className="bg-[#F8F9FB] border border-[#E2E5EC] rounded-md px-2.5 py-1.5 flex items-center justify-between">
+              <span className="text-[#6B7280]">Y</span>
+              <span className="font-mono tabular-nums text-[#111827]">
+                {Math.round(selectedBlock.y)} pt
+              </span>
+            </div>
+            <div className="bg-[#F8F9FB] border border-[#E2E5EC] rounded-md px-2.5 py-1.5 flex items-center justify-between">
+              <span className="text-[#6B7280]">Width</span>
+              <span className="font-mono tabular-nums text-[#111827]">
+                {Math.round(selectedBlock.width)} pt
+              </span>
+            </div>
+            <div className="bg-[#F8F9FB] border border-[#E2E5EC] rounded-md px-2.5 py-1.5 flex items-center justify-between">
+              <span className="text-[#6B7280]">Height</span>
+              <span className="font-mono tabular-nums text-[#111827]">
+                {Math.round(selectedBlock.height)} pt
+              </span>
+            </div>
+          </div>
+
+          <div className="space-y-1.5 pt-1">
+            {selectedBlock.isOriginal && selectedBlock.isModified && (
+              <button
+                type="button"
+                onClick={() => onRevertTextBlock(selectedPage.id, selectedBlock.id)}
+                className="w-full h-8 px-3 text-xs font-medium text-[#111827] bg-[#F8F9FB] hover:bg-[#ECEFF4] border border-[#E2E5EC] rounded-md flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Revert to Original Text
+              </button>
+            )}
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onDuplicateTextBlock(selectedPage.id, selectedBlock.id)}
+                className="h-8 px-2.5 text-xs font-medium text-[#4B5563] hover:text-[#111827] bg-white hover:bg-[#F8F9FB] border border-[#E2E5EC] rounded-md flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Duplicate
+              </button>
+              <button
+                type="button"
+                onClick={() => onDeleteTextBlock(selectedPage.id, selectedBlock.id)}
+                className="h-8 px-2.5 text-xs font-medium text-[#DC2626] bg-white hover:bg-[#FEF2F2] border border-[#E2E5EC] rounded-md flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {selectedBlock.isOriginal ? 'Clear' : 'Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    );
+  }
+
+  // --- OVERLAY INSPECTOR ---
+  if (selectedOverlay && selectedPage) {
+    return (
+      <aside className="w-[276px] shrink-0 bg-white border-l border-[#E2E5EC] flex flex-col h-full overflow-y-auto studio-scroll">
+        <div className="px-4 py-3.5 border-b border-[#E2E5EC]">
+          <h2 className="font-display text-[13px] font-semibold text-[#111827] capitalize">
+            {selectedOverlay.type === 'shape'
+              ? `${selectedOverlay.shapeKind} Shape`
+              : `${selectedOverlay.type} Properties`}
+          </h2>
+          <p className="text-[11px] text-[#6B7280] mt-0.5">Selected page object</p>
+        </div>
+
+        <div className="px-4 py-4 space-y-4">
+          {(selectedOverlay.type === 'highlight' ||
+            selectedOverlay.type === 'underline' ||
+            selectedOverlay.type === 'strikethrough') && (
+            <>
+              <div>
+                <label className="block text-[11px] text-[#4B5563] mb-1.5">Markup Color</label>
+                <div className="flex items-center gap-1.5">
+                  {MARKUP_SWATCHES.map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() =>
+                        onUpdateOverlay(selectedPage.id, selectedOverlay.id, { color: hex }, true)
+                      }
+                      className={`w-6 h-6 rounded border ${
+                        selectedOverlay.color === hex
+                          ? 'border-[#111827] scale-110'
+                          : 'border-black/10'
+                      }`}
+                      style={{ backgroundColor: hex }}
+                    />
+                  ))}
+                </div>
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-[#4B5563]">Opacity</label>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {Math.round(selectedOverlay.opacity * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.15}
+                  max={1}
+                  step={0.05}
+                  value={selectedOverlay.opacity}
+                  onChange={(e) =>
+                    onUpdateOverlay(
+                      selectedPage.id,
+                      selectedOverlay.id,
+                      { opacity: parseFloat(e.target.value) },
+                      false
+                    )
+                  }
+                  className="w-full accent-[#1D4ED8]"
+                />
+              </div>
+            </>
+          )}
+
+          {selectedOverlay.type === 'ink' && (
+            <>
+              <div>
+                <label className="block text-[11px] text-[#4B5563] mb-1.5">Stroke Color</label>
+                <div className="flex items-center gap-1.5">
+                  {INK_SWATCHES.filter((h) => h !== '#FFFFFF').map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() =>
+                        onUpdateOverlay(
+                          selectedPage.id,
+                          selectedOverlay.id,
+                          { strokeColor: hex },
+                          true
+                        )
+                      }
+                      className={`w-6 h-6 rounded border ${
+                        selectedOverlay.strokeColor === hex
+                          ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
+                          : 'border-[#CBD5E1]'
+                      }`}
+                      style={{ backgroundColor: hex }}
+                    />
+                  ))}
+                </div>
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-[#4B5563]">Stroke Width</label>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {selectedOverlay.strokeWidth.toFixed(1)} pt
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={12}
+                  step={0.5}
+                  value={selectedOverlay.strokeWidth}
+                  onChange={(e) =>
+                    onUpdateOverlay(
+                      selectedPage.id,
+                      selectedOverlay.id,
+                      { strokeWidth: parseFloat(e.target.value) },
+                      false
+                    )
+                  }
+                  className="w-full accent-[#1D4ED8]"
+                />
+              </div>
+            </>
+          )}
+
+          {selectedOverlay.type === 'shape' && (
+            <>
+              <div>
+                <label className="block text-[11px] text-[#4B5563] mb-1.5">Stroke Color</label>
+                <div className="flex items-center gap-1.5">
+                  {INK_SWATCHES.filter((h) => h !== '#FFFFFF').map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() =>
+                        onUpdateOverlay(
+                          selectedPage.id,
+                          selectedOverlay.id,
+                          { strokeColor: hex },
+                          true
+                        )
+                      }
+                      className={`w-6 h-6 rounded border ${
+                        selectedOverlay.strokeColor === hex
+                          ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
+                          : 'border-[#CBD5E1]'
+                      }`}
+                      style={{ backgroundColor: hex }}
+                    />
+                  ))}
+                </div>
+              </div>
+              {selectedOverlay.shapeKind !== 'line' && selectedOverlay.shapeKind !== 'arrow' && (
+                <div>
+                  <label className="block text-[11px] text-[#4B5563] mb-1.5">Fill Color</label>
+                  <div className="flex items-center gap-1.5">
+                    {SHAPE_FILL_SWATCHES.map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        onClick={() =>
+                          onUpdateOverlay(
+                            selectedPage.id,
+                            selectedOverlay.id,
+                            { fillColor: hex },
+                            true
+                          )
+                        }
+                        title={hex === 'transparent' ? 'No fill' : hex}
+                        className={`w-6 h-6 rounded border text-[9px] flex items-center justify-center ${
+                          selectedOverlay.fillColor === hex
+                            ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
+                            : 'border-[#CBD5E1]'
+                        }`}
+                        style={{
+                          backgroundColor: hex === 'transparent' ? '#FFFFFF' : hex,
+                        }}
+                      >
+                        {hex === 'transparent' ? '/' : ''}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-[#4B5563]">Border Width</label>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {selectedOverlay.strokeWidth} pt
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={8}
+                  step={0.5}
+                  value={selectedOverlay.strokeWidth}
+                  onChange={(e) =>
+                    onUpdateOverlay(
+                      selectedPage.id,
+                      selectedOverlay.id,
+                      { strokeWidth: parseFloat(e.target.value) },
+                      false
+                    )
+                  }
+                  className="w-full accent-[#1D4ED8]"
+                />
+              </div>
+            </>
+          )}
+
+          {(selectedOverlay.type === 'image' || selectedOverlay.type === 'signature') && (
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] text-[#4B5563]">Opacity</label>
+                <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                  {Math.round(selectedOverlay.opacity * 100)}%
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.2}
+                max={1}
+                step={0.05}
+                value={selectedOverlay.opacity}
+                onChange={(e) =>
+                  onUpdateOverlay(
+                    selectedPage.id,
+                    selectedOverlay.id,
+                    { opacity: parseFloat(e.target.value) },
+                    false
+                  )
+                }
+                className="w-full accent-[#1D4ED8]"
+              />
+            </div>
+          )}
+
+          {selectedOverlay.type === 'note' && (
+            <div>
+              <label className="block text-[11px] text-[#4B5563] mb-1">Comment Text</label>
+              <textarea
+                rows={4}
+                value={selectedOverlay.content}
+                onChange={(e) =>
+                  onUpdateOverlay(
+                    selectedPage.id,
+                    selectedOverlay.id,
+                    { content: e.target.value },
+                    false
+                  )
+                }
+                onBlur={() =>
+                  onUpdateOverlay(
+                    selectedPage.id,
+                    selectedOverlay.id,
+                    { content: selectedOverlay.content },
+                    true
+                  )
+                }
+                placeholder="Write a review comment..."
+                className="w-full text-xs bg-[#F8F9FB] border border-[#E2E5EC] rounded-md p-2 text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
+              />
+            </div>
+          )}
+
+          <div className="pt-2 border-t border-[#E2E5EC]">
+            <button
+              type="button"
+              onClick={() => onDeleteOverlay(selectedPage.id, selectedOverlay.id)}
+              className="w-full h-8 px-3 text-xs font-medium text-[#DC2626] bg-white hover:bg-[#FEF2F2] border border-[#E2E5EC] rounded-md flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Delete Selected Object
+            </button>
+          </div>
+        </div>
+      </aside>
+    );
+  }
+
+  // --- DEFAULT DOCUMENT & TOOL SETTINGS INSPECTOR ---
+  const totalTextEdits = doc.pages.reduce(
+    (sum, p) => sum + p.textBlocks.filter((b) => b.isModified || !b.isOriginal).length,
+    0
+  );
+  const totalOverlays = doc.pages.reduce((sum, p) => sum + p.overlays.length, 0);
+
+  return (
+    <aside className="w-[276px] shrink-0 bg-white border-l border-[#E2E5EC] flex flex-col h-full overflow-y-auto studio-scroll">
+      <div className="px-4 py-3.5 border-b border-[#E2E5EC]">
+        <h2 className="font-display text-[13px] font-semibold text-[#111827]">Inspector</h2>
+        <p className="text-[11px] text-[#6B7280] mt-0.5">
+          Click any paragraph to edit text directly
+        </p>
+      </div>
+
+      {/* Active Tool Pre-Configuration */}
+      {(activeTool === 'highlight' ||
+        activeTool === 'underline' ||
+        activeTool === 'strikethrough' ||
+        activeTool === 'ink' ||
+        activeTool === 'rect' ||
+        activeTool === 'roundedRect' ||
+        activeTool === 'ellipse' ||
+        activeTool === 'line' ||
+        activeTool === 'arrow') && (
+        <div className="px-4 py-4 border-b border-[#E2E5EC] space-y-3">
+          <div className="text-[11px] font-medium text-[#6B7280]">Active Tool Style</div>
+
+          {(activeTool === 'highlight' ||
+            activeTool === 'underline' ||
+            activeTool === 'strikethrough') && (
+            <div className="flex items-center gap-1.5">
+              {MARKUP_SWATCHES.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => onUpdateToolDefaults({ markupColor: hex })}
+                  className={`w-6 h-6 rounded border ${
+                    toolDefaults.markupColor === hex
+                      ? 'border-[#111827] scale-110'
+                      : 'border-black/10'
+                  }`}
+                  style={{ backgroundColor: hex }}
+                />
+              ))}
+            </div>
+          )}
+
+          {activeTool === 'ink' && (
+            <>
+              <div className="flex items-center gap-1.5">
+                {INK_SWATCHES.filter((h) => h !== '#FFFFFF').map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    onClick={() => onUpdateToolDefaults({ inkColor: hex })}
+                    className={`w-6 h-6 rounded border ${
+                      toolDefaults.inkColor === hex
+                        ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
+                        : 'border-[#CBD5E1]'
+                    }`}
+                    style={{ backgroundColor: hex }}
+                  />
+                ))}
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[11px] text-[#4B5563]">Pen Weight</span>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {toolDefaults.inkWidth} pt
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={10}
+                  step={0.5}
+                  value={toolDefaults.inkWidth}
+                  onChange={(e) =>
+                    onUpdateToolDefaults({ inkWidth: parseFloat(e.target.value) })
+                  }
+                  className="w-full accent-[#1D4ED8]"
+                />
+              </div>
+            </>
+          )}
+
+          {(activeTool === 'rect' ||
+            activeTool === 'roundedRect' ||
+            activeTool === 'ellipse' ||
+            activeTool === 'line' ||
+            activeTool === 'arrow') && (
+            <>
+              <div>
+                <span className="block text-[11px] text-[#4B5563] mb-1.5">Stroke</span>
+                <div className="flex items-center gap-1.5">
+                  {INK_SWATCHES.filter((h) => h !== '#FFFFFF').map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() => onUpdateToolDefaults({ shapeStrokeColor: hex })}
+                      className={`w-5 h-5 rounded border ${
+                        toolDefaults.shapeStrokeColor === hex
+                          ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
+                          : 'border-[#CBD5E1]'
+                      }`}
+                      style={{ backgroundColor: hex }}
+                    />
+                  ))}
+                </div>
+              </div>
+              {activeTool !== 'line' && activeTool !== 'arrow' && (
+                <div>
+                  <span className="block text-[11px] text-[#4B5563] mb-1.5">Fill</span>
+                  <div className="flex items-center gap-1.5">
+                    {SHAPE_FILL_SWATCHES.map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        onClick={() => onUpdateToolDefaults({ shapeFillColor: hex })}
+                        className={`w-5 h-5 rounded border text-[9px] flex items-center justify-center ${
+                          toolDefaults.shapeFillColor === hex
+                            ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
+                            : 'border-[#CBD5E1]'
+                        }`}
+                        style={{ backgroundColor: hex === 'transparent' ? '#FFFFFF' : hex }}
+                      >
+                        {hex === 'transparent' ? '/' : ''}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Document Summary */}
+      <div className="px-4 py-4 border-b border-[#E2E5EC] space-y-2.5">
+        <div className="text-[11px] font-medium text-[#6B7280]">Document Overview</div>
+        <dl className="space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <dt className="text-[#6B7280]">Pages</dt>
+            <dd className="font-mono tabular-nums text-[#111827]">{doc.pages.length}</dd>
+          </div>
+          {activePage && (
+            <div className="flex items-center justify-between">
+              <dt className="text-[#6B7280]">Current Sheet</dt>
+              <dd className="font-mono tabular-nums text-[#111827]">
+                {Math.round(activePage.width)} × {Math.round(activePage.height)} pt
+              </dd>
+            </div>
+          )}
+          <div className="flex items-center justify-between">
+            <dt className="text-[#6B7280]">Text Edits</dt>
+            <dd className="font-mono tabular-nums text-[#111827]">{totalTextEdits}</dd>
+          </div>
+          <div className="flex items-center justify-between">
+            <dt className="text-[#6B7280]">Annotations & Media</dt>
+            <dd className="font-mono tabular-nums text-[#111827]">{totalOverlays}</dd>
+          </div>
+        </dl>
+      </div>
+
+      {/* Quick Document Actions */}
+      <div className="px-4 py-4 space-y-2">
+        <div className="text-[11px] font-medium text-[#6B7280] mb-1">Quick Actions</div>
+        <button
+          type="button"
+          onClick={onInsertBlankPage}
+          className="w-full h-8 px-3 text-xs font-medium text-[#111827] bg-[#F8F9FB] hover:bg-[#ECEFF4] border border-[#E2E5EC] rounded-md flex items-center gap-2 transition-colors"
+        >
+          <FilePlus2 className="w-3.5 h-3.5 text-[#4B5563]" />
+          Insert Blank Page
+        </button>
+        <button
+          type="button"
+          onClick={onTriggerMergePdf}
+          className="w-full h-8 px-3 text-xs font-medium text-[#111827] bg-[#F8F9FB] hover:bg-[#ECEFF4] border border-[#E2E5EC] rounded-md flex items-center gap-2 transition-colors"
+        >
+          <FolderPlus className="w-3.5 h-3.5 text-[#4B5563]" />
+          Merge Another PDF
+        </button>
+        <button
+          type="button"
+          onClick={onExportPdf}
+          className="w-full h-8 px-3 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md flex items-center gap-2 transition-colors"
+        >
+          <Download className="w-3.5 h-3.5" />
+          Export Final PDF
+        </button>
+      </div>
+
+      {/* Quiet Editing Tip */}
+      <div className="mt-auto px-4 py-3.5 border-t border-[#E2E5EC] bg-[#F8F9FB]">
+        <p className="text-[11px] leading-relaxed text-[#6B7280]">
+          Double-click any text block on the page to edit copy directly. Drag side handles to reflow lines, or revert any edited block to its original PDF text.
+        </p>
+      </div>
+    </aside>
+  );
+};
