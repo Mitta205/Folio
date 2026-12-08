@@ -100,9 +100,9 @@ export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
   const missingFontCount = fontAudit.filter((f) => f.status === 'missing').length;
 
   return (
-    <aside className="w-[248px] shrink-0 bg-white border-r border-[#E2E5EC] flex flex-col h-full overflow-hidden">
+    <aside className="w-[248px] shrink-0 bg-[var(--color-surface)] border-r border-[var(--color-border-hairline)] flex flex-col h-full overflow-hidden">
       {/* Clean 4-tab selector */}
-      <div className="grid grid-cols-4 border-b border-[#E2E5EC] shrink-0">
+      <div className="grid grid-cols-4 border-b border-[var(--color-border-hairline)] shrink-0">
         {[
           { id: 'pages', label: 'Pages', icon: Layers },
           { id: 'comments', label: 'Notes', icon: MessageSquare },
@@ -118,8 +118,8 @@ export const LeftStudioRail: React.FC<LeftStudioRailProps> = ({
               onClick={() => onChangeTab(tab.id as LeftRailTab)}
               className={`h-10 text-[11px] font-medium flex flex-col items-center justify-center gap-0.5 border-b-2 transition-colors whitespace-nowrap ${
                 active
-                  ? 'border-[#1D4ED8] text-[#1D4ED8] bg-[#EFF6FF]/40'
-                  : 'border-transparent text-[#6B7280] hover:text-[#111827]'
+                  ? 'border-[var(--color-accent)] text-[var(--color-accent)] bg-[var(--color-accent-tint)]'
+                  : 'border-transparent text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
               }`}
             >
               <Icon className="w-3.5 h-3.5" />

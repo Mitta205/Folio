@@ -1,9 +1,10 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { Request, Response } from 'express';
-import { GoogleGenAI, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -247,19 +248,67 @@ async function getOpenRouterCatalog(): Promise<{
 // Short-lived PKCE verifier store (10 minute TTL)
 const pkceStore = new Map<string, { verifier: string; createdAt: number }>();
 
-// Server-side OpenRouter OAuth session store (24 hour TTL) — raw OpenRouter keys stay strictly server-side
+// Persisted Server-side OpenRouter OAuth session store (90 day TTL) — raw OpenRouter keys stay strictly server-side
+const SESSION_STORE_FILE = path.join(os.tmpdir(), 'folio-openrouter-sessions.json');
 const openrouterSessionStore = new Map<string, { openrouterKey: string; createdAt: number }>();
 
 const PKCE_TTL_MS = 10 * 60 * 1000;
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
+function loadPersistedSessions(): void {
+  try {
+    if (!fs.existsSync(SESSION_STORE_FILE)) return;
+    const raw = fs.readFileSync(SESSION_STORE_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, { openrouterKey?: string; createdAt?: number }>;
+    const now = Date.now();
+    for (const [token, entry] of Object.entries(parsed || {})) {
+      if (
+        typeof token === 'string' &&
+        token.length >= 16 &&
+        entry &&
+        typeof entry.openrouterKey === 'string' &&
+        typeof entry.createdAt === 'number' &&
+        now - entry.createdAt <= SESSION_TTL_MS
+      ) {
+        openrouterSessionStore.set(token, {
+          openrouterKey: entry.openrouterKey,
+          createdAt: entry.createdAt,
+        });
+      }
+    }
+  } catch {
+    // Ignore corrupt or missing session file
+  }
+}
+
+function persistSessionsToDisk(): void {
+  try {
+    const obj: Record<string, { openrouterKey: string; createdAt: number }> = {};
+    for (const [token, entry] of openrouterSessionStore.entries()) {
+      obj[token] = entry;
+    }
+    fs.writeFileSync(SESSION_STORE_FILE, JSON.stringify(obj), { mode: 0o600 });
+  } catch {
+    // Ignore write failure in read-only environments
+  }
+}
+
+loadPersistedSessions();
 
 function pruneStores(): void {
   const now = Date.now();
   for (const [k, v] of pkceStore.entries()) {
     if (now - v.createdAt > PKCE_TTL_MS) pkceStore.delete(k);
   }
+  let removedSession = false;
   for (const [k, v] of openrouterSessionStore.entries()) {
-    if (now - v.createdAt > SESSION_TTL_MS) openrouterSessionStore.delete(k);
+    if (now - v.createdAt > SESSION_TTL_MS) {
+      openrouterSessionStore.delete(k);
+      removedSession = true;
+    }
+  }
+  if (removedSession) {
+    persistSessionsToDisk();
   }
 }
 
@@ -324,12 +373,6 @@ function getConfiguredEnvOpenRouterKey(): string | null {
   return k;
 }
 
-function getConfiguredGeminiKey(): string | null {
-  const k = process.env.GEMINI_API_KEY?.trim();
-  if (!k || k === 'MY_GEMINI_API_KEY') return null;
-  return k;
-}
-
 function resolveOpenRouterKey(req: Request): { key: string; source: 'oauth' | 'env' } | null {
   pruneStores();
   const token = getSessionToken(req);
@@ -344,19 +387,6 @@ function resolveOpenRouterKey(req: Request): { key: string; source: 'oauth' | 'e
     return { key: envKey, source: 'env' };
   }
   return null;
-}
-
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = getConfiguredGeminiKey();
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
 }
 
 interface IncomingBlock {
@@ -398,17 +428,15 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
 
-  // --- Assistant Connection Status ---
+  // --- Assistant Connection Status (OpenRouter Only) ---
   app.get('/api/assistant/status', async (req: Request, res: Response) => {
     const orAuth = resolveOpenRouterKey(req);
-    const geminiReady = Boolean(getConfiguredGeminiKey());
     const baseUrl = getBaseAppUrl(req);
     const catalog = await getOpenRouterCatalog();
 
     res.json({
       openrouterConnected: Boolean(orAuth),
       openrouterSource: orAuth?.source || null,
-      builtinReady: geminiReady,
       callbackUrl: `${baseUrl}/auth/openrouter/callback`,
       recommendedModels: catalog.recommended,
       openrouterModels: catalog.all,
@@ -510,15 +538,16 @@ async function startServer() {
         openrouterKey: data.key,
         createdAt: Date.now(),
       });
+      persistSessionsToDisk();
 
       res.setHeader(
         'Set-Cookie',
-        `folio_or_session=${encodeURIComponent(sessionToken)}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=86400`
+        `folio_or_session=${encodeURIComponent(sessionToken)}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=7776000`
       );
 
       sendPopupResponse(
         { type: 'OPENROUTER_OAUTH_SUCCESS', sessionToken },
-        'OpenRouter connected. This window will close automatically.'
+        'OpenRouter connected and saved. This window will close automatically.'
       );
     } catch {
       sendPopupResponse(
@@ -539,6 +568,7 @@ async function startServer() {
     const token = getSessionToken(req);
     if (token) {
       openrouterSessionStore.delete(token);
+      persistSessionsToDisk();
     }
     res.setHeader(
       'Set-Cookie',
@@ -634,169 +664,72 @@ Never invent blockIds that were not provided in the context. Only include blocks
             prompt || 'Improve clarity, grammar, and conciseness while keeping the same tone.'
           }\n\n--- PDF BLOCKS ---\n${formattedContext}`;
 
-    const requestedProvider = body.provider === 'openrouter' ? 'openrouter' : 'builtin';
     const orAuth = resolveOpenRouterKey(req);
 
     try {
-      // --- ROUTE A: OPENROUTER ---
-      if (requestedProvider === 'openrouter') {
-        if (!orAuth) {
-          res.status(401).json({
-            error: 'OpenRouter is not connected. Click "Connect OpenRouter" or switch to the Built-in Assistant.',
-          });
-          return;
-        }
-
-        const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
-        const chosenModel =
-          requestedModel && OPENROUTER_MODEL_ID_REGEX.test(requestedModel)
-            ? requestedModel
-            : DEFAULT_OPENROUTER_MODEL;
-
-        const orPayload: Record<string, unknown> = {
-          model: chosenModel,
-          messages: [
-            { role: 'system', content: systemInstruction },
-            { role: 'user', content: userPrompt },
-          ],
-        };
-        if (wantsStructuredEdits) {
-          orPayload.response_format = { type: 'json_object' };
-        }
-
-        const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${orAuth.key}`,
-            'HTTP-Referer': getBaseAppUrl(req),
-            'X-Title': 'Folio PDF Studio',
-          },
-          body: JSON.stringify(orPayload),
+      if (!orAuth) {
+        res.status(401).json({
+          error: 'OpenRouter is not connected. Click "Connect OpenRouter" to sign in.',
         });
+        return;
+      }
 
-        const orJson = (await orRes.json().catch(() => ({}))) as {
-          choices?: Array<{ message?: { content?: string } }>;
-          error?: { message?: string };
-        };
+      const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+      const chosenModel =
+        requestedModel && OPENROUTER_MODEL_ID_REGEX.test(requestedModel)
+          ? requestedModel
+          : DEFAULT_OPENROUTER_MODEL;
 
-        if (!orRes.ok) {
-          res.status(orRes.status).json({
-            error: orJson.error?.message || `OpenRouter request failed (${orRes.status}).`,
-          });
-          return;
-        }
+      const orPayload: Record<string, unknown> = {
+        model: chosenModel,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: userPrompt },
+        ],
+      };
+      if (wantsStructuredEdits) {
+        orPayload.response_format = { type: 'json_object' };
+      }
 
-        const rawText = orJson.choices?.[0]?.message?.content?.trim() || '';
-        if (!wantsStructuredEdits) {
-          res.json({
-            providerUsed: 'openrouter',
-            modelUsed: chosenModel,
-            reply: rawText,
-            edits: [],
-          });
-          return;
-        }
+      const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${orAuth.key}`,
+          'HTTP-Referer': getBaseAppUrl(req),
+          'X-Title': 'Folio PDF Studio',
+        },
+        body: JSON.stringify(orPayload),
+      });
 
-        const parsed = extractJsonObject(rawText);
-        const reply =
-          typeof parsed?.reply === 'string' && parsed.reply.trim()
-            ? parsed.reply.trim()
-            : rawText || 'Here are the suggested revisions.';
-        const rawEdits = Array.isArray(parsed?.edits) ? parsed.edits : [];
-        const edits: ProposedEditOutput[] = [];
+      const orJson = (await orRes.json().catch(() => ({}))) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        error?: { message?: string };
+      };
 
-        for (const item of rawEdits) {
-          if (!item || typeof item !== 'object') continue;
-          const rec = item as Record<string, unknown>;
-          const blockId = typeof rec.blockId === 'string' ? rec.blockId : '';
-          const proposedText = typeof rec.proposedText === 'string' ? rec.proposedText.trim() : '';
-          const reason = typeof rec.reason === 'string' ? rec.reason.trim() : 'Suggested revision';
-          const sourceBlock = blockMap.get(blockId);
-          if (!sourceBlock || !proposedText || proposedText === sourceBlock.text.trim()) continue;
-          edits.push({
-            blockId: sourceBlock.id,
-            pageId: sourceBlock.pageId,
-            pageNumber: sourceBlock.pageNumber,
-            reason,
-            originalText: sourceBlock.text,
-            proposedText,
-          });
-        }
+      if (!orRes.ok) {
+        res.status(orRes.status).json({
+          error: orJson.error?.message || `OpenRouter request failed (${orRes.status}).`,
+        });
+        return;
+      }
 
+      const rawText = orJson.choices?.[0]?.message?.content?.trim() || '';
+      if (!wantsStructuredEdits) {
         res.json({
           providerUsed: 'openrouter',
           modelUsed: chosenModel,
-          reply,
-          edits,
-        });
-        return;
-      }
-
-      // --- ROUTE B: BUILT-IN FALLBACK (GEMINI 4 HYDROGEN) ---
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({
-          error:
-            'Built-in assistant key is not available. Connect your OpenRouter account or configure GEMINI_API_KEY in Settings > Secrets.',
-        });
-        return;
-      }
-
-      const model = 'gemini-4-hydrogen';
-
-      if (!wantsStructuredEdits) {
-        const response = await ai.models.generateContent({
-          model,
-          contents: userPrompt,
-          config: { systemInstruction },
-        });
-        res.json({
-          providerUsed: 'builtin',
-          modelUsed: model,
-          reply: (response.text || '').trim(),
+          reply: rawText,
           edits: [],
         });
         return;
       }
 
-      const response = await ai.models.generateContent({
-        model,
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              reply: {
-                type: Type.STRING,
-                description: 'Concise explanation of the answer or proposed edits.',
-              },
-              edits: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    blockId: { type: Type.STRING },
-                    reason: { type: Type.STRING },
-                    proposedText: { type: Type.STRING },
-                  },
-                  required: ['blockId', 'reason', 'proposedText'],
-                },
-              },
-            },
-            required: ['reply', 'edits'],
-          },
-        },
-      });
-
-      const rawText = (response.text || '').trim();
       const parsed = extractJsonObject(rawText);
       const reply =
         typeof parsed?.reply === 'string' && parsed.reply.trim()
           ? parsed.reply.trim()
-          : 'Review the proposed edits below.';
+          : rawText || 'Here are the suggested revisions.';
       const rawEdits = Array.isArray(parsed?.edits) ? parsed.edits : [];
       const edits: ProposedEditOutput[] = [];
 
@@ -819,8 +752,8 @@ Never invent blockIds that were not provided in the context. Only include blocks
       }
 
       res.json({
-        providerUsed: 'builtin',
-        modelUsed: model,
+        providerUsed: 'openrouter',
+        modelUsed: chosenModel,
         reply,
         edits,
       });
@@ -1018,116 +951,62 @@ ${missingChars.map((c) => JSON.stringify(c)).join(', ')}`;
       return out;
     };
 
-    const requestedProvider = body.provider === 'openrouter' ? 'openrouter' : 'builtin';
     const orAuth = resolveOpenRouterKey(req);
 
     try {
-      if (requestedProvider === 'openrouter') {
-        if (!orAuth) {
-          res.status(401).json({
-            error:
-              'OpenRouter is not connected. Click "Connect OpenRouter" or switch to the Built-in Model.',
-          });
-          return;
-        }
-
-        const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
-        const chosenModel =
-          requestedModel && OPENROUTER_MODEL_ID_REGEX.test(requestedModel)
-            ? requestedModel
-            : 'anthropic/claude-sonnet-5.5';
-
-        const safeReferer = getBaseAppUrl(req).replace(/[^\x20-\x7E]/g, '');
-
-        const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${orAuth.key}`,
-            'HTTP-Referer': safeReferer,
-            'X-Title': 'Folio PDF Studio - Font Forge',
-          },
-          body: JSON.stringify({
-            model: chosenModel,
-            temperature: 0.2,
-            response_format: { type: 'json_object' },
-            messages: [
-              { role: 'system', content: systemInstruction },
-              { role: 'user', content: userPrompt },
-            ],
-          }),
-        });
-
-        const orJson = (await orRes.json().catch(() => ({}))) as {
-          choices?: Array<{ message?: { content?: string } }>;
-          error?: { message?: string };
-        };
-
-        if (!orRes.ok) {
-          res.status(orRes.status).json({
-            error: orJson.error?.message || `OpenRouter request failed (${orRes.status}).`,
-          });
-          return;
-        }
-
-        const rawText = orJson.choices?.[0]?.message?.content?.trim() || '';
-        const parsed = extractJsonObject(rawText);
-        const glyphs = sanitizeSynthesizedGlyphs(parsed?.glyphs);
-
-        res.json({
-          providerUsed: 'openrouter',
-          modelUsed: chosenModel,
-          glyphs,
+      if (!orAuth) {
+        res.status(401).json({
+          error: 'OpenRouter is not connected. Click "Connect OpenRouter" to synthesize missing glyphs.',
         });
         return;
       }
 
-      // Built-in fallback (Gemini 4 Hydrogen)
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({
-          error:
-            'Built-in model is not available. Connect your OpenRouter account to synthesize missing glyphs.',
-        });
-        return;
-      }
+      const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+      const chosenModel =
+        requestedModel && OPENROUTER_MODEL_ID_REGEX.test(requestedModel)
+          ? requestedModel
+          : 'anthropic/claude-sonnet-5.5';
 
-      const model = 'gemini-4-hydrogen';
-      const response = await ai.models.generateContent({
-        model,
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          temperature: 0.2,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              glyphs: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    char: { type: Type.STRING },
-                    advanceWidth: { type: Type.NUMBER },
-                    path: { type: Type.STRING },
-                  },
-                  required: ['char', 'advanceWidth', 'path'],
-                },
-              },
-            },
-            required: ['glyphs'],
-          },
+      const safeReferer = getBaseAppUrl(req).replace(/[^\x20-\x7E]/g, '');
+
+      const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${orAuth.key}`,
+          'HTTP-Referer': safeReferer,
+          'X-Title': 'Folio PDF Studio - Font Forge',
         },
+        body: JSON.stringify({
+          model: chosenModel,
+          temperature: 0.2,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
       });
 
-      const rawText = (response.text || '').trim();
+      const orJson = (await orRes.json().catch(() => ({}))) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        error?: { message?: string };
+      };
+
+      if (!orRes.ok) {
+        res.status(orRes.status).json({
+          error: orJson.error?.message || `OpenRouter request failed (${orRes.status}).`,
+        });
+        return;
+      }
+
+      const rawText = orJson.choices?.[0]?.message?.content?.trim() || '';
       const parsed = extractJsonObject(rawText);
       const glyphs = sanitizeSynthesizedGlyphs(parsed?.glyphs);
 
       res.json({
-        providerUsed: 'builtin',
-        modelUsed: model,
+        providerUsed: 'openrouter',
+        modelUsed: chosenModel,
         glyphs,
       });
     } catch (err) {

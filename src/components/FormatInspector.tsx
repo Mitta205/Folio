@@ -37,6 +37,16 @@ import {
 } from '../types/pdf';
 import { ensureGoogleFontLoaded, resolveFontForFamily } from '../lib/fontRegistry';
 import { ActiveToolDefaults } from './PdfPageCanvas';
+import { ColorWheelPicker } from './ColorWheelPicker';
+
+export type EyedropperTarget =
+  | 'text'
+  | 'shapeStroke'
+  | 'shapeFill'
+  | 'ink'
+  | 'marker'
+  | 'pencil'
+  | 'markup';
 
 interface FormatInspectorProps {
   doc: StudioDocument;
@@ -45,9 +55,10 @@ interface FormatInspectorProps {
   activeTool: ToolType;
   toolDefaults: ActiveToolDefaults;
   eyedropperActive: boolean;
+  eyedropperTarget: EyedropperTarget;
   customFonts: CustomFontAsset[];
   fontAudit: FontAuditEntry[];
-  onToggleEyedropper: () => void;
+  onToggleEyedropper: (target?: EyedropperTarget) => void;
   onUpdateToolDefaults: (patch: Partial<ActiveToolDefaults>) => void;
   onUpdateTextBlock: (
     pageId: string,
@@ -72,10 +83,6 @@ interface FormatInspectorProps {
   onOpenFontsAudit: () => void;
 }
 
-const INK_SWATCHES = ['#111827', '#1E3A8A', '#1D4ED8', '#374151', '#0F766E', '#B91C1C', '#FFFFFF'];
-const MARKUP_SWATCHES = ['#FACC15', '#4ADE80', '#38BDF8', '#FB7185', '#C084FC'];
-const SHAPE_FILL_SWATCHES = ['transparent', '#EFF6FF', '#FEF9C3', '#F1F5F9', '#FEE2E2', '#FFFFFF'];
-
 export const FormatInspector: React.FC<FormatInspectorProps> = ({
   doc,
   activePage,
@@ -83,6 +90,7 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
   activeTool,
   toolDefaults,
   eyedropperActive,
+  eyedropperTarget,
   customFonts,
   fontAudit,
   onToggleEyedropper,
@@ -438,57 +446,14 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
             />
           </div>
 
-          {/* Text Color + Eyedropper */}
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <label className="text-[11px] text-[#4B5563]">Ink Color</label>
-              <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">{s.color}</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              {INK_SWATCHES.map((hex) => (
-                <button
-                  key={hex}
-                  type="button"
-                  onClick={() => updateStyle({ color: hex })}
-                  className={`w-5 h-5 rounded border transition-transform ${
-                    s.color.toUpperCase() === hex
-                      ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8] scale-110'
-                      : 'border-[#CBD5E1]'
-                  }`}
-                  style={{ backgroundColor: hex }}
-                  aria-label={`Set text color ${hex}`}
-                />
-              ))}
-              <label
-                title="Custom ink color"
-                className="w-6 h-6 rounded border border-[#E2E5EC] bg-[#F8F9FB] flex items-center justify-center cursor-pointer overflow-hidden relative ml-auto"
-              >
-                <input
-                  type="color"
-                  value={s.color}
-                  onChange={(e) => updateStyle({ color: e.target.value.toUpperCase() }, false)}
-                  onBlur={() => updateStyle({ color: s.color }, true)}
-                  className="opacity-0 absolute inset-0 cursor-pointer"
-                />
-                <span
-                  className="w-3.5 h-3.5 rounded-sm border border-black/15"
-                  style={{ backgroundColor: s.color }}
-                />
-              </label>
-              <button
-                type="button"
-                onClick={onToggleEyedropper}
-                title="Sample color from PDF page"
-                className={`w-6 h-6 rounded border flex items-center justify-center transition-colors ${
-                  eyedropperActive
-                    ? 'bg-[#1D4ED8] text-white border-[#1D4ED8]'
-                    : 'bg-[#F8F9FB] text-[#4B5563] border-[#E2E5EC] hover:text-[#111827]'
-                }`}
-              >
-                <Pipette className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
+          {/* Text Color + Color Wheel + Eyedropper */}
+          <ColorWheelPicker
+            label="Ink Color"
+            value={s.color}
+            eyedropperActive={eyedropperActive && eyedropperTarget === 'text'}
+            onTogglePageEyedropper={() => onToggleEyedropper('text')}
+            onChange={(hex, commit) => updateStyle({ color: hex }, Boolean(commit))}
+          />
         </div>
 
         {/* Paragraph & Reflow */}
@@ -700,25 +665,97 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
             selectedOverlay.type === 'underline' ||
             selectedOverlay.type === 'strikethrough') && (
             <>
+              <ColorWheelPicker
+                label="Markup Color"
+                value={selectedOverlay.color}
+                eyedropperActive={eyedropperActive && eyedropperTarget === 'markup'}
+                onTogglePageEyedropper={() => onToggleEyedropper('markup')}
+                onChange={(hex, commit) =>
+                  onUpdateOverlay(selectedPage.id, selectedOverlay.id, { color: hex }, Boolean(commit))
+                }
+              />
               <div>
-                <label className="block text-[11px] text-[#4B5563] mb-1.5">Markup Color</label>
-                <div className="flex items-center gap-1.5">
-                  {MARKUP_SWATCHES.map((hex) => (
-                    <button
-                      key={hex}
-                      type="button"
-                      onClick={() =>
-                        onUpdateOverlay(selectedPage.id, selectedOverlay.id, { color: hex }, true)
-                      }
-                      className={`w-6 h-6 rounded border ${
-                        selectedOverlay.color === hex
-                          ? 'border-[#111827] scale-110'
-                          : 'border-black/10'
-                      }`}
-                      style={{ backgroundColor: hex }}
-                    />
-                  ))}
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-[#4B5563]">Opacity</label>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {Math.round(selectedOverlay.opacity * 100)}%
+                  </span>
                 </div>
+                <input
+                  type="range"
+                  min={0.15}
+                  max={1}
+                  step={0.05}
+                  value={selectedOverlay.opacity}
+                  onChange={(e) =>
+                    onUpdateOverlay(
+                      selectedPage.id,
+                      selectedOverlay.id,
+                      { opacity: parseFloat(e.target.value) },
+                      false
+                    )
+                  }
+                  onPointerUp={() =>
+                    onUpdateOverlay(
+                      selectedPage.id,
+                      selectedOverlay.id,
+                      { opacity: selectedOverlay.opacity },
+                      true
+                    )
+                  }
+                  className="w-full accent-[var(--color-accent)]"
+                />
+              </div>
+            </>
+          )}
+
+          {selectedOverlay.type === 'ink' && (
+            <>
+              <ColorWheelPicker
+                label="Stroke Color"
+                value={selectedOverlay.strokeColor}
+                eyedropperActive={eyedropperActive && eyedropperTarget === 'ink'}
+                onTogglePageEyedropper={() => onToggleEyedropper('ink')}
+                onChange={(hex, commit) =>
+                  onUpdateOverlay(
+                    selectedPage.id,
+                    selectedOverlay.id,
+                    { strokeColor: hex },
+                    Boolean(commit)
+                  )
+                }
+              />
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-[#4B5563]">Stroke Width</label>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {selectedOverlay.strokeWidth.toFixed(1)} pt
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={28}
+                  step={0.5}
+                  value={selectedOverlay.strokeWidth}
+                  onChange={(e) =>
+                    onUpdateOverlay(
+                      selectedPage.id,
+                      selectedOverlay.id,
+                      { strokeWidth: parseFloat(e.target.value) },
+                      false
+                    )
+                  }
+                  onPointerUp={() =>
+                    onUpdateOverlay(
+                      selectedPage.id,
+                      selectedOverlay.id,
+                      { strokeWidth: selectedOverlay.strokeWidth },
+                      true
+                    )
+                  }
+                  className="w-full accent-[var(--color-accent)]"
+                />
               </div>
               <div>
                 <div className="flex items-center justify-between mb-1">
@@ -741,61 +778,15 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
                       false
                     )
                   }
-                  className="w-full accent-[#1D4ED8]"
-                />
-              </div>
-            </>
-          )}
-
-          {selectedOverlay.type === 'ink' && (
-            <>
-              <div>
-                <label className="block text-[11px] text-[#4B5563] mb-1.5">Stroke Color</label>
-                <div className="flex items-center gap-1.5">
-                  {INK_SWATCHES.filter((h) => h !== '#FFFFFF').map((hex) => (
-                    <button
-                      key={hex}
-                      type="button"
-                      onClick={() =>
-                        onUpdateOverlay(
-                          selectedPage.id,
-                          selectedOverlay.id,
-                          { strokeColor: hex },
-                          true
-                        )
-                      }
-                      className={`w-6 h-6 rounded border ${
-                        selectedOverlay.strokeColor === hex
-                          ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
-                          : 'border-[#CBD5E1]'
-                      }`}
-                      style={{ backgroundColor: hex }}
-                    />
-                  ))}
-                </div>
-              </div>
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11px] text-[#4B5563]">Stroke Width</label>
-                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
-                    {selectedOverlay.strokeWidth.toFixed(1)} pt
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={1}
-                  max={12}
-                  step={0.5}
-                  value={selectedOverlay.strokeWidth}
-                  onChange={(e) =>
+                  onPointerUp={() =>
                     onUpdateOverlay(
                       selectedPage.id,
                       selectedOverlay.id,
-                      { strokeWidth: parseFloat(e.target.value) },
-                      false
+                      { opacity: selectedOverlay.opacity },
+                      true
                     )
                   }
-                  className="w-full accent-[#1D4ED8]"
+                  className="w-full accent-[var(--color-accent)]"
                 />
               </div>
             </>
@@ -803,62 +794,36 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
 
           {selectedOverlay.type === 'shape' && (
             <>
-              <div>
-                <label className="block text-[11px] text-[#4B5563] mb-1.5">Stroke Color</label>
-                <div className="flex items-center gap-1.5">
-                  {INK_SWATCHES.filter((h) => h !== '#FFFFFF').map((hex) => (
-                    <button
-                      key={hex}
-                      type="button"
-                      onClick={() =>
-                        onUpdateOverlay(
-                          selectedPage.id,
-                          selectedOverlay.id,
-                          { strokeColor: hex },
-                          true
-                        )
-                      }
-                      className={`w-6 h-6 rounded border ${
-                        selectedOverlay.strokeColor === hex
-                          ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
-                          : 'border-[#CBD5E1]'
-                      }`}
-                      style={{ backgroundColor: hex }}
-                    />
-                  ))}
-                </div>
-              </div>
+              <ColorWheelPicker
+                label="Stroke Color"
+                value={selectedOverlay.strokeColor}
+                eyedropperActive={eyedropperActive && eyedropperTarget === 'shapeStroke'}
+                onTogglePageEyedropper={() => onToggleEyedropper('shapeStroke')}
+                onChange={(hex, commit) =>
+                  onUpdateOverlay(
+                    selectedPage.id,
+                    selectedOverlay.id,
+                    { strokeColor: hex },
+                    Boolean(commit)
+                  )
+                }
+              />
               {selectedOverlay.shapeKind !== 'line' && selectedOverlay.shapeKind !== 'arrow' && (
-                <div>
-                  <label className="block text-[11px] text-[#4B5563] mb-1.5">Fill Color</label>
-                  <div className="flex items-center gap-1.5">
-                    {SHAPE_FILL_SWATCHES.map((hex) => (
-                      <button
-                        key={hex}
-                        type="button"
-                        onClick={() =>
-                          onUpdateOverlay(
-                            selectedPage.id,
-                            selectedOverlay.id,
-                            { fillColor: hex },
-                            true
-                          )
-                        }
-                        title={hex === 'transparent' ? 'No fill' : hex}
-                        className={`w-6 h-6 rounded border text-[9px] flex items-center justify-center ${
-                          selectedOverlay.fillColor === hex
-                            ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
-                            : 'border-[#CBD5E1]'
-                        }`}
-                        style={{
-                          backgroundColor: hex === 'transparent' ? '#FFFFFF' : hex,
-                        }}
-                      >
-                        {hex === 'transparent' ? '/' : ''}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <ColorWheelPicker
+                  label="Fill Color"
+                  value={selectedOverlay.fillColor}
+                  allowTransparent
+                  eyedropperActive={eyedropperActive && eyedropperTarget === 'shapeFill'}
+                  onTogglePageEyedropper={() => onToggleEyedropper('shapeFill')}
+                  onChange={(hex, commit) =>
+                    onUpdateOverlay(
+                      selectedPage.id,
+                      selectedOverlay.id,
+                      { fillColor: hex },
+                      Boolean(commit)
+                    )
+                  }
+                />
               )}
               <div>
                 <div className="flex items-center justify-between mb-1">
@@ -870,7 +835,7 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
                 <input
                   type="range"
                   min={0}
-                  max={8}
+                  max={12}
                   step={0.5}
                   value={selectedOverlay.strokeWidth}
                   onChange={(e) =>
@@ -881,7 +846,47 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
                       false
                     )
                   }
-                  className="w-full accent-[#1D4ED8]"
+                  onPointerUp={() =>
+                    onUpdateOverlay(
+                      selectedPage.id,
+                      selectedOverlay.id,
+                      { strokeWidth: selectedOverlay.strokeWidth },
+                      true
+                    )
+                  }
+                  className="w-full accent-[var(--color-accent)]"
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] text-[#4B5563]">Opacity</label>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {Math.round(selectedOverlay.opacity * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={1}
+                  step={0.05}
+                  value={selectedOverlay.opacity}
+                  onChange={(e) =>
+                    onUpdateOverlay(
+                      selectedPage.id,
+                      selectedOverlay.id,
+                      { opacity: parseFloat(e.target.value) },
+                      false
+                    )
+                  }
+                  onPointerUp={() =>
+                    onUpdateOverlay(
+                      selectedPage.id,
+                      selectedOverlay.id,
+                      { opacity: selectedOverlay.opacity },
+                      true
+                    )
+                  }
+                  className="w-full accent-[var(--color-accent)]"
                 />
               </div>
             </>
@@ -979,51 +984,39 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
         activeTool === 'underline' ||
         activeTool === 'strikethrough' ||
         activeTool === 'ink' ||
+        activeTool === 'marker' ||
+        activeTool === 'pencil' ||
+        activeTool === 'eraser' ||
         activeTool === 'rect' ||
         activeTool === 'roundedRect' ||
         activeTool === 'ellipse' ||
+        activeTool === 'triangle' ||
         activeTool === 'line' ||
         activeTool === 'arrow') && (
-        <div className="px-4 py-4 border-b border-[#E2E5EC] space-y-3">
+        <div className="px-4 py-4 border-b border-[#E2E5EC] space-y-3.5">
           <div className="text-[11px] font-medium text-[#6B7280]">Active Tool Style</div>
 
           {(activeTool === 'highlight' ||
             activeTool === 'underline' ||
             activeTool === 'strikethrough') && (
-            <div className="flex items-center gap-1.5">
-              {MARKUP_SWATCHES.map((hex) => (
-                <button
-                  key={hex}
-                  type="button"
-                  onClick={() => onUpdateToolDefaults({ markupColor: hex })}
-                  className={`w-6 h-6 rounded border ${
-                    toolDefaults.markupColor === hex
-                      ? 'border-[#111827] scale-110'
-                      : 'border-black/10'
-                  }`}
-                  style={{ backgroundColor: hex }}
-                />
-              ))}
-            </div>
+            <ColorWheelPicker
+              label="Markup Color"
+              value={toolDefaults.markupColor}
+              eyedropperActive={eyedropperActive && eyedropperTarget === 'markup'}
+              onTogglePageEyedropper={() => onToggleEyedropper('markup')}
+              onChange={(hex) => onUpdateToolDefaults({ markupColor: hex })}
+            />
           )}
 
           {activeTool === 'ink' && (
             <>
-              <div className="flex items-center gap-1.5">
-                {INK_SWATCHES.filter((h) => h !== '#FFFFFF').map((hex) => (
-                  <button
-                    key={hex}
-                    type="button"
-                    onClick={() => onUpdateToolDefaults({ inkColor: hex })}
-                    className={`w-6 h-6 rounded border ${
-                      toolDefaults.inkColor === hex
-                        ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
-                        : 'border-[#CBD5E1]'
-                    }`}
-                    style={{ backgroundColor: hex }}
-                  />
-                ))}
-              </div>
+              <ColorWheelPicker
+                label="Pen Color"
+                value={toolDefaults.inkColor}
+                eyedropperActive={eyedropperActive && eyedropperTarget === 'ink'}
+                onTogglePageEyedropper={() => onToggleEyedropper('ink')}
+                onChange={(hex) => onUpdateToolDefaults({ inkColor: hex })}
+              />
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <span className="text-[11px] text-[#4B5563]">Pen Weight</span>
@@ -1034,64 +1027,186 @@ export const FormatInspector: React.FC<FormatInspectorProps> = ({
                 <input
                   type="range"
                   min={1}
-                  max={10}
+                  max={14}
                   step={0.5}
                   value={toolDefaults.inkWidth}
                   onChange={(e) =>
                     onUpdateToolDefaults({ inkWidth: parseFloat(e.target.value) })
                   }
-                  className="w-full accent-[#1D4ED8]"
+                  className="w-full accent-[var(--color-accent)]"
                 />
               </div>
             </>
           )}
 
+          {activeTool === 'marker' && (
+            <>
+              <ColorWheelPicker
+                label="Marker Color"
+                value={toolDefaults.markerColor}
+                eyedropperActive={eyedropperActive && eyedropperTarget === 'marker'}
+                onTogglePageEyedropper={() => onToggleEyedropper('marker')}
+                onChange={(hex) => onUpdateToolDefaults({ markerColor: hex })}
+              />
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[11px] text-[#4B5563]">Marker Tip Width</span>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {toolDefaults.markerWidth} pt
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={4}
+                  max={28}
+                  step={1}
+                  value={toolDefaults.markerWidth}
+                  onChange={(e) =>
+                    onUpdateToolDefaults({ markerWidth: parseFloat(e.target.value) })
+                  }
+                  className="w-full accent-[var(--color-accent)]"
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[11px] text-[#4B5563]">Marker Opacity</span>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {Math.round(toolDefaults.markerOpacity * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.15}
+                  max={0.85}
+                  step={0.05}
+                  value={toolDefaults.markerOpacity}
+                  onChange={(e) =>
+                    onUpdateToolDefaults({ markerOpacity: parseFloat(e.target.value) })
+                  }
+                  className="w-full accent-[var(--color-accent)]"
+                />
+              </div>
+            </>
+          )}
+
+          {activeTool === 'pencil' && (
+            <>
+              <ColorWheelPicker
+                label="Pencil Color"
+                value={toolDefaults.pencilColor}
+                eyedropperActive={eyedropperActive && eyedropperTarget === 'pencil'}
+                onTogglePageEyedropper={() => onToggleEyedropper('pencil')}
+                onChange={(hex) => onUpdateToolDefaults({ pencilColor: hex })}
+              />
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[11px] text-[#4B5563]">Lead Thickness</span>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {toolDefaults.pencilWidth} pt
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={4}
+                  step={0.25}
+                  value={toolDefaults.pencilWidth}
+                  onChange={(e) =>
+                    onUpdateToolDefaults({ pencilWidth: parseFloat(e.target.value) })
+                  }
+                  className="w-full accent-[var(--color-accent)]"
+                />
+              </div>
+            </>
+          )}
+
+          {activeTool === 'eraser' && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] text-[#4B5563]">Eraser Radius</span>
+                <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                  {toolDefaults.eraserRadius} pt
+                </span>
+              </div>
+              <input
+                type="range"
+                min={6}
+                max={40}
+                step={2}
+                value={toolDefaults.eraserRadius}
+                onChange={(e) =>
+                  onUpdateToolDefaults({ eraserRadius: parseFloat(e.target.value) })
+                }
+                className="w-full accent-[var(--color-accent)]"
+              />
+              <p className="text-[11px] text-[#6B7280]">
+                Drag over ink strokes, markers, highlights, or shapes to erase them.
+              </p>
+            </div>
+          )}
+
           {(activeTool === 'rect' ||
             activeTool === 'roundedRect' ||
             activeTool === 'ellipse' ||
+            activeTool === 'triangle' ||
             activeTool === 'line' ||
             activeTool === 'arrow') && (
             <>
-              <div>
-                <span className="block text-[11px] text-[#4B5563] mb-1.5">Stroke</span>
-                <div className="flex items-center gap-1.5">
-                  {INK_SWATCHES.filter((h) => h !== '#FFFFFF').map((hex) => (
-                    <button
-                      key={hex}
-                      type="button"
-                      onClick={() => onUpdateToolDefaults({ shapeStrokeColor: hex })}
-                      className={`w-5 h-5 rounded border ${
-                        toolDefaults.shapeStrokeColor === hex
-                          ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
-                          : 'border-[#CBD5E1]'
-                      }`}
-                      style={{ backgroundColor: hex }}
-                    />
-                  ))}
-                </div>
-              </div>
+              <ColorWheelPicker
+                label="Stroke Color"
+                value={toolDefaults.shapeStrokeColor}
+                eyedropperActive={eyedropperActive && eyedropperTarget === 'shapeStroke'}
+                onTogglePageEyedropper={() => onToggleEyedropper('shapeStroke')}
+                onChange={(hex) => onUpdateToolDefaults({ shapeStrokeColor: hex })}
+              />
               {activeTool !== 'line' && activeTool !== 'arrow' && (
-                <div>
-                  <span className="block text-[11px] text-[#4B5563] mb-1.5">Fill</span>
-                  <div className="flex items-center gap-1.5">
-                    {SHAPE_FILL_SWATCHES.map((hex) => (
-                      <button
-                        key={hex}
-                        type="button"
-                        onClick={() => onUpdateToolDefaults({ shapeFillColor: hex })}
-                        className={`w-5 h-5 rounded border text-[9px] flex items-center justify-center ${
-                          toolDefaults.shapeFillColor === hex
-                            ? 'border-[#1D4ED8] ring-1 ring-[#1D4ED8]'
-                            : 'border-[#CBD5E1]'
-                        }`}
-                        style={{ backgroundColor: hex === 'transparent' ? '#FFFFFF' : hex }}
-                      >
-                        {hex === 'transparent' ? '/' : ''}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <ColorWheelPicker
+                  label="Fill Color"
+                  value={toolDefaults.shapeFillColor}
+                  allowTransparent
+                  eyedropperActive={eyedropperActive && eyedropperTarget === 'shapeFill'}
+                  onTogglePageEyedropper={() => onToggleEyedropper('shapeFill')}
+                  onChange={(hex) => onUpdateToolDefaults({ shapeFillColor: hex })}
+                />
               )}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[11px] text-[#4B5563]">Border Width</span>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {toolDefaults.shapeStrokeWidth} pt
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={12}
+                  step={0.5}
+                  value={toolDefaults.shapeStrokeWidth}
+                  onChange={(e) =>
+                    onUpdateToolDefaults({ shapeStrokeWidth: parseFloat(e.target.value) })
+                  }
+                  className="w-full accent-[var(--color-accent)]"
+                />
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[11px] text-[#4B5563]">Opacity</span>
+                  <span className="text-[11px] font-mono tabular-nums text-[#6B7280]">
+                    {Math.round((toolDefaults.shapeOpacity ?? 1) * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={1}
+                  step={0.05}
+                  value={toolDefaults.shapeOpacity ?? 1}
+                  onChange={(e) =>
+                    onUpdateToolDefaults({ shapeOpacity: parseFloat(e.target.value) })
+                  }
+                  className="w-full accent-[var(--color-accent)]"
+                />
+              </div>
             </>
           )}
         </div>

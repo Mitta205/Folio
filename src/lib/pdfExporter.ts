@@ -446,6 +446,22 @@ function drawShapeOverlay(page: PDFPage, item: ShapeOverlay, pageHeight: number)
       opacity: item.opacity,
       borderOpacity: item.opacity,
     });
+  } else if (item.shapeKind === 'triangle') {
+    const topX = item.x + item.width / 2;
+    const topY = item.y;
+    const leftX = item.x;
+    const rightX = item.x + item.width;
+    const botY = item.y + item.height;
+    const pathD = `M ${topX} ${topY} L ${rightX} ${botY} L ${leftX} ${botY} Z`;
+    page.drawSvgPath(pathD, {
+      x: 0,
+      y: pageHeight,
+      borderColor: item.strokeWidth > 0 ? strokeColor : undefined,
+      borderWidth: item.strokeWidth,
+      color: fillColor,
+      opacity: item.opacity,
+      borderOpacity: item.opacity,
+    });
   } else if (item.shapeKind === 'line' || item.shapeKind === 'arrow') {
     const x1 = item.x1 ?? item.x;
     const y1 = pageHeight - (item.y1 ?? item.y);

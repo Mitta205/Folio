@@ -1,4 +1,4 @@
-export type StudioMode = 'edit' | 'annotate' | 'insert' | 'organize' | 'fonts';
+export type StudioMode = 'edit' | 'annotate' | 'insert' | 'organize' | 'fonts' | 'settings';
 
 export type ToolType =
   | 'select'
@@ -10,9 +10,13 @@ export type ToolType =
   | 'strikethrough'
   | 'note'
   | 'ink'
+  | 'marker'
+  | 'pencil'
+  | 'eraser'
   | 'rect'
   | 'roundedRect'
   | 'ellipse'
+  | 'triangle'
   | 'line'
   | 'arrow'
   | 'image'
@@ -87,6 +91,16 @@ export interface TextBlock {
 
 export type FontResolutionStatus = 'custom' | 'standard' | 'web' | 'system' | 'missing';
 
+export interface HybridFontMetadata {
+  isHybrid: boolean;
+  sourceNote?: string;
+  rawPdfFonts?: string[];
+  glyphOrigins?: Record<string, 'pdf' | 'ai'>;
+  estimatedRegularStemWidth?: number;
+  thicknessOffset?: number;
+  sourceDocTitle?: string;
+}
+
 export interface CustomFontAsset {
   id: string;
   familyName: string;
@@ -99,6 +113,8 @@ export interface CustomFontAsset {
   fontWeight?: number;
   /** CSS/OpenType posture ('normal' or 'italic') */
   fontStyle?: 'normal' | 'italic';
+  /** Optional persisted provenance metadata for hybrid-retrieved fonts */
+  hybridMetadata?: HybridFontMetadata;
 }
 
 export interface SimilarFontSuggestion {
@@ -134,7 +150,6 @@ export interface OpenRouterModelOption {
 export interface AssistantStatusResponse {
   openrouterConnected: boolean;
   openrouterSource: 'oauth' | 'env' | null;
-  builtinReady: boolean;
   callbackUrl: string;
   recommendedModels: OpenRouterModelOption[];
   openrouterModels: OpenRouterModelOption[];
@@ -184,16 +199,19 @@ export interface NoteOverlay {
   resolved?: boolean;
 }
 
+export type InkBrushType = 'pen' | 'marker' | 'pencil';
+
 export interface InkOverlay {
   id: string;
   type: 'ink';
+  brushType?: InkBrushType;
   points: Array<{ x: number; y: number }>;
   strokeColor: string;
   strokeWidth: number;
   opacity: number;
 }
 
-export type ShapeKind = 'rect' | 'roundedRect' | 'ellipse' | 'line' | 'arrow';
+export type ShapeKind = 'rect' | 'roundedRect' | 'ellipse' | 'triangle' | 'line' | 'arrow';
 
 export interface ShapeOverlay {
   id: string;
@@ -232,6 +250,34 @@ export type OverlayItem =
   | InkOverlay
   | ShapeOverlay
   | ImageOverlay;
+
+export interface HistoryEntry {
+  id: string;
+  label: string;
+  detail?: string;
+  timestamp: number;
+  pages: PageDescriptor[];
+}
+
+export type StudioTheme = 'light' | 'warm' | 'dark';
+export type StudioAccent = 'blue' | 'emerald' | 'indigo' | 'slate' | 'crimson' | 'amber';
+export type StudioDensity = 'comfortable' | 'compact';
+
+export interface StudioSettings {
+  theme: StudioTheme;
+  accent: StudioAccent;
+  canvasGrid: boolean;
+  pageShadows: boolean;
+  showPageCaptions: boolean;
+  showTextOutlines: boolean;
+  showHistoryPanel: boolean;
+  density: StudioDensity;
+  defaultZoom: number | 'fit';
+  zoomStep: number;
+  maxHistorySteps: number;
+  autoSaveMs: number;
+  reviewerName: string;
+}
 
 export interface PageDescriptor {
   id: string;

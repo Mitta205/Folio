@@ -8,10 +8,12 @@ import {
   ExternalLink,
   FilePlus2,
   FolderOpen,
+  HardDrive,
   Loader2,
   RefreshCw,
   Sparkles,
   Square,
+  Trash2,
   Type,
   Upload,
   Wand2,
@@ -21,6 +23,7 @@ import {
   AssistantStatusResponse,
   CustomFontAsset,
   FontAuditEntry,
+  HybridFontMetadata,
   StudioDocument,
 } from '../types/pdf';
 import {
@@ -38,11 +41,13 @@ import {
   commandsToPathString,
   compileHybridOtfFont,
   glyphCommandsToSvgD,
+  inspectStoredCustomFontAssets,
   obliqueGlyphCommands,
   parseFontPathString,
   runHybridFontRetrieval,
   triggerOtfDownload,
 } from '../lib/fontForgeEngine';
+import { loadSavedGlyphModel, saveGlyphModel } from '../lib/settings';
 
 interface MissingFontsWorkspaceProps {
   doc: StudioDocument;
@@ -56,13 +61,16 @@ interface MissingFontsWorkspaceProps {
     targetPdfFamily: string;
     fileName: string;
     bytes: Uint8Array;
+    hybridMetadata?: HybridFontMetadata;
     faces?: Array<{
       fileName: string;
       bytes: Uint8Array;
       fontWeight: number;
       fontStyle: 'normal' | 'italic';
+      hybridMetadata?: HybridFontMetadata;
     }>;
   }) => Promise<void>;
+  onDeleteCustomFontFamily: (fontIds: string[], familyName: string) => Promise<void>;
   onUploadFontForFamily: (targetPdfFamily?: string) => void;
   onLoadCustomFontDemoPdf: () => Promise<void>;
   onTriggerOpenPdf: () => void;
@@ -99,6 +107,24 @@ const GLYPH_RECOMMENDED_MODELS = [
 
 type CharsetFilter = 'all' | 'upper' | 'lower' | 'digits' | 'signs' | 'missing';
 
+interface SavedFontFamilyGroup {
+  key: string;
+  familyName: string;
+  assets: CustomFontAsset[];
+  isHybrid: boolean;
+  createdAt: number;
+  totalBytes: number;
+  boundPdfFamilies: string[];
+  sourceDocTitle?: string;
+}
+
+function formatBytesShort(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(kb >= 100 ? 0 : 1)} KB`;
+  return `${(kb / 1024).toFixed(2)} MB`;
+}
+
 export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
   doc,
   fontAudit,
@@ -107,14 +133,53 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
   openrouterSessionToken,
   onConnectOpenRouter,
   onInstallHybridFont,
+  onDeleteCustomFontFamily,
   onUploadFontForFamily,
   onLoadCustomFontDemoPdf,
   onTriggerOpenPdf,
   onReturnToEditor,
 }) => {
-  // Primary list: fonts that are NOT installed locally (missing, or recently bound via hybrid/custom TTF)
-  const notInstalledFonts = useMemo(
-    () => fontAudit.filter((f) => f.status === 'missing' || f.status === 'custom'),
+  // Group all saved/installed custom & hybrid fonts by family so they remain completely viewable forever
+  const savedFontFamilies = useMemo<SavedFontFamilyGroup[]>(() => {
+    const map = new Map<string, SavedFontFamilyGroup>();
+    for (const asset of customFonts) {
+      const key = asset.familyName.trim().toLowerCase();
+      const existing = map.get(key);
+      const isHybrid = Boolean(
+        asset.hybridMetadata?.isHybrid || asset.fileName.endsWith('-Hybrid.otf')
+      );
+      if (existing) {
+        existing.assets.push(asset);
+        existing.isHybrid = existing.isHybrid || isHybrid;
+        existing.createdAt = Math.max(existing.createdAt, asset.createdAt);
+        existing.totalBytes += asset.bytes?.byteLength || 0;
+        for (const bf of asset.boundPdfFamilies) {
+          if (!existing.boundPdfFamilies.some((x) => x.toLowerCase() === bf.toLowerCase())) {
+            existing.boundPdfFamilies.push(bf);
+          }
+        }
+        if (!existing.sourceDocTitle && asset.hybridMetadata?.sourceDocTitle) {
+          existing.sourceDocTitle = asset.hybridMetadata.sourceDocTitle;
+        }
+      } else {
+        map.set(key, {
+          key,
+          familyName: asset.familyName,
+          assets: [asset],
+          isHybrid,
+          createdAt: asset.createdAt,
+          totalBytes: asset.bytes?.byteLength || 0,
+          boundPdfFamilies: [...asset.boundPdfFamilies],
+          sourceDocTitle: asset.hybridMetadata?.sourceDocTitle,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }, [customFonts]);
+
+  // Missing fonts in current PDF that are NOT yet installed/hybrid-retrieved
+  const missingOnlyFonts = useMemo(
+    () => fontAudit.filter((f) => f.status === 'missing'),
     [fontAudit]
   );
   const otherFonts = useMemo(
@@ -123,7 +188,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
   );
 
   const [selectedFamily, setSelectedFamily] = useState<string | null>(
-    notInstalledFonts[0]?.canonicalFamily || null
+    missingOnlyFonts[0]?.canonicalFamily || savedFontFamilies[0]?.familyName || null
   );
   const [retrieval, setRetrieval] = useState<HybridRetrievalResult | null>(null);
   const [retrieving, setRetrieving] = useState(false);
@@ -143,12 +208,11 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
   const [selectedMissingChars, setSelectedMissingChars] = useState<Set<string>>(new Set());
   const [focusedChar, setFocusedChar] = useState<string | null>(null);
 
-  // AI Glyph Synthesis state
+  // AI Glyph Synthesis state (OpenRouter-only, persisted model selection)
   const openrouterConnected = Boolean(assistantStatus?.openrouterConnected);
-  const [aiProvider, setAiProvider] = useState<'openrouter' | 'builtin'>(
-    openrouterConnected ? 'openrouter' : 'builtin'
+  const [aiModel, setAiModel] = useState<string>(() =>
+    loadSavedGlyphModel(GLYPH_RECOMMENDED_MODELS[0].id)
   );
-  const [aiModel, setAiModel] = useState<string>(GLYPH_RECOMMENDED_MODELS[0].id);
   const [synthesizing, setSynthesizing] = useState(false);
   const [synthProgress, setSynthProgress] = useState<string | null>(null);
   const [synthError, setSynthError] = useState<string | null>(null);
@@ -163,31 +227,90 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
   const [installing, setInstalling] = useState(false);
   const [installedNotice, setInstalledNotice] = useState<string | null>(null);
   const [loadingDemo, setLoadingDemo] = useState(false);
+  const hydratedKeyRef = useRef<string | null>(null);
 
-  // Sync default provider if OpenRouter becomes connected
-  useEffect(() => {
-    if (openrouterConnected) {
-      setAiProvider('openrouter');
-    }
-  }, [openrouterConnected]);
+  const handleSelectAiModel = (nextModel: string) => {
+    setAiModel(nextModel);
+    saveGlyphModel(nextModel);
+  };
 
-  // Keep selectedFamily synced when document changes
+  // Match selected family against both saved studio/hybrid fonts and active PDF audit entries
+  const activeSavedGroup = useMemo<SavedFontFamilyGroup | null>(() => {
+    if (!selectedFamily) return null;
+    const lower = selectedFamily.trim().toLowerCase();
+    return (
+      savedFontFamilies.find(
+        (g) =>
+          g.key === lower ||
+          g.boundPdfFamilies.some((bf) => bf.trim().toLowerCase() === lower)
+      ) || null
+    );
+  }, [savedFontFamilies, selectedFamily]);
+
+  const activeAuditEntry = useMemo(() => {
+    if (!selectedFamily) return null;
+    const lower = selectedFamily.trim().toLowerCase();
+    return (
+      fontAudit.find((f) => f.canonicalFamily.trim().toLowerCase() === lower) ||
+      (activeSavedGroup
+        ? fontAudit.find((f) =>
+            activeSavedGroup.boundPdfFamilies.some(
+              (bf) => bf.trim().toLowerCase() === f.canonicalFamily.trim().toLowerCase()
+            )
+          ) || null
+        : null)
+    );
+  }, [fontAudit, selectedFamily, activeSavedGroup]);
+
+  // Keep selectedFamily valid when document or saved fonts change
   useEffect(() => {
-    const exists = fontAudit.some((f) => f.canonicalFamily === selectedFamily);
-    if (!exists) {
-      setSelectedFamily(notInstalledFonts[0]?.canonicalFamily || null);
+    const lower = selectedFamily?.trim().toLowerCase();
+    const existsInSaved = Boolean(
+      lower &&
+        savedFontFamilies.some(
+          (g) => g.key === lower || g.boundPdfFamilies.some((bf) => bf.toLowerCase() === lower)
+        )
+    );
+    const existsInAudit = Boolean(
+      lower && fontAudit.some((f) => f.canonicalFamily.trim().toLowerCase() === lower)
+    );
+    if (!existsInSaved && !existsInAudit) {
+      const next =
+        savedFontFamilies[0]?.familyName ||
+        missingOnlyFonts[0]?.canonicalFamily ||
+        otherFonts[0]?.canonicalFamily ||
+        null;
+      setSelectedFamily(next);
       setRetrieval(null);
+      hydratedKeyRef.current = null;
       setActiveStyle('regular');
       setGlyphMapsByStyle({});
       setFocusedChar(null);
       setInstalledNotice(null);
     }
-  }, [doc.id, fontAudit, notInstalledFonts, selectedFamily]);
+  }, [doc.id, fontAudit, missingOnlyFonts, otherFonts, savedFontFamilies, selectedFamily]);
 
-  const activeAuditEntry = useMemo(
-    () => fontAudit.find((f) => f.canonicalFamily === selectedFamily) || null,
-    [fontAudit, selectedFamily]
-  );
+  // Auto-hydrate any already-retrieved hybrid / installed font immediately on selection
+  useEffect(() => {
+    if (!activeSavedGroup) return;
+    const hydrationSig = `${activeSavedGroup.key}:${activeSavedGroup.assets
+      .map((a) => `${a.id}:${a.createdAt}`)
+      .join(',')}`;
+    if (hydratedKeyRef.current === hydrationSig && retrieval) return;
+
+    hydratedKeyRef.current = hydrationSig;
+    const hydrated = inspectStoredCustomFontAssets(
+      activeSavedGroup.familyName,
+      activeSavedGroup.assets
+    );
+    setRetrieval(hydrated);
+    setActiveStyle(hydrated.activeStyle);
+    setThicknessOffset(activeSavedGroup.assets[0]?.hybridMetadata?.thicknessOffset ?? 0);
+    setGlyphMapsByStyle({ ...hydrated.glyphsByStyle });
+    setSelectedMissingChars(new Set());
+    setFocusedChar(hydrated.extractedChars[0] || hydrated.missingChars[0] || null);
+    setSynthError(null);
+  }, [activeSavedGroup, retrieval]);
 
   // Find descriptor from first matching block in doc (preferring upright regular block)
   const activeDescriptor = useMemo(() => {
@@ -211,8 +334,9 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
 
   // Reset retrieval when switching fonts
   const handleSelectFont = (family: string) => {
-    if (family === selectedFamily) return;
+    if (family.trim().toLowerCase() === (selectedFamily || '').trim().toLowerCase()) return;
     cancelSynthRef.current = true;
+    hydratedKeyRef.current = null;
     setSelectedFamily(family);
     setRetrieval(null);
     setActiveStyle('regular');
@@ -539,8 +663,8 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
           method: 'POST',
           headers,
           body: JSON.stringify({
-            provider: aiProvider,
-            model: aiProvider === 'openrouter' ? aiModel : undefined,
+            provider: 'openrouter',
+            model: aiModel,
             fontName: retrieval.canonicalFamily,
             descriptor: effectiveDescriptor,
             metrics: retrieval.metrics,
@@ -589,7 +713,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
 
       if (!cancelSynthRef.current && generatedTotal === 0) {
         setSynthError(
-          'The AI model returned no valid vector outlines. Try switching to Claude Sonnet 5.5 or Built-in Model.'
+          'The OpenRouter model returned no valid vector outlines. Try switching to Claude Sonnet 5.5 or GPT-6.2 Sol.'
         );
       }
     } catch (err) {
@@ -602,7 +726,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
   };
 
   // Step 3a: Compile full multi-weight hybrid .otf family (Regular + Bold + Italic + Bold Italic)
-  // and install directly into Folio editor + PDF exporter
+  // and install directly into Folio editor + PDF exporter with complete persisted provenance
   const handleInstallCompiledFont = async () => {
     if (!retrieval) return;
     setInstalling(true);
@@ -620,18 +744,47 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
         setSynthError('Extract or synthesize at least one glyph before compiling.');
         return;
       }
+
+      const buildOriginsForStyle = (variant: FontStyleVariant): Record<string, 'pdf' | 'ai'> => {
+        const origins: Record<string, 'pdf' | 'ai'> = {};
+        const styleMap = glyphMapsByStyle[variant] || glyphMapsByStyle.regular || {};
+        for (const [ch, g] of Object.entries(styleMap)) {
+          if (g && (g.origin === 'pdf' || g.origin === 'ai')) {
+            origins[ch] = g.origin;
+          }
+        }
+        return origins;
+      };
+
       const primaryFace =
         familyFaces.find((f) => f.styleVariant === 'regular') || familyFaces[0];
+      const baseMeta: HybridFontMetadata = {
+        isHybrid: true,
+        sourceNote: retrieval.embeddedSourceNote,
+        rawPdfFonts: retrieval.rawPdfFonts,
+        estimatedRegularStemWidth: retrieval.estimatedRegularStemWidth,
+        thicknessOffset,
+        sourceDocTitle: doc.title,
+      };
+
       await onInstallHybridFont({
         familyName: primaryFace.familyName,
         targetPdfFamily: retrieval.canonicalFamily,
         fileName: primaryFace.fileName,
         bytes: primaryFace.bytes,
+        hybridMetadata: {
+          ...baseMeta,
+          glyphOrigins: buildOriginsForStyle(primaryFace.styleVariant),
+        },
         faces: familyFaces.map((f) => ({
           fileName: f.fileName,
           bytes: f.bytes,
           fontWeight: f.fontWeight,
           fontStyle: f.fontStyle,
+          hybridMetadata: {
+            ...baseMeta,
+            glyphOrigins: buildOriginsForStyle(f.styleVariant),
+          },
         })),
       });
       const thicknessNote =
@@ -639,7 +792,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
           ? ` with ${thicknessOffset > 0 ? `+${thicknessOffset}` : thicknessOffset}u thickness`
           : '';
       setInstalledNotice(
-        `Installed "${primaryFace.familyName}" multi-weight family (${familyFaces.length} styles: Regular, Bold, Italic, Bold Italic${thicknessNote}) — bold headings and regular body text now match automatically in editor & PDF export.`
+        `Saved "${primaryFace.familyName}" multi-weight family (${familyFaces.length} styles: Regular, Bold, Italic, Bold Italic${thicknessNote}) — viewable anytime in the Fonts tab and active across editor & PDF export.`
       );
     } catch (err) {
       setSynthError(err instanceof Error ? err.message : 'Could not compile hybrid font.');
@@ -696,139 +849,206 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
     return { recommended: GLYPH_RECOMMENDED_MODELS, extras };
   }, [assistantStatus?.openrouterModels]);
 
+  const handleDownloadAllSavedStyles = () => {
+    if (!activeSavedGroup) return;
+    activeSavedGroup.assets.forEach((asset, idx) => {
+      window.setTimeout(() => {
+        triggerOtfDownload(asset.bytes, asset.fileName);
+      }, idx * 140);
+    });
+  };
+
   const focusedGlyph = focusedChar ? glyphMap[focusedChar] : null;
-  const existingInstalledCustom = activeAuditEntry
-    ? customFonts.find(
-        (cf) =>
-          cf.familyName.toLowerCase() === activeAuditEntry.canonicalFamily.toLowerCase() ||
-          cf.boundPdfFamilies.some(
-            (bf) => bf.toLowerCase() === activeAuditEntry.canonicalFamily.toLowerCase()
-          )
-      )
-    : null;
+  const existingInstalledCustom = activeSavedGroup?.assets[0] || null;
 
   return (
-    <div className="flex-1 flex min-h-0 overflow-hidden bg-[#F4F5F7]">
-      {/* LEFT COLUMN: Not Installed Fonts in File */}
-      <aside className="w-[300px] shrink-0 bg-white border-r border-[#E2E5EC] flex flex-col h-full overflow-hidden">
-        <div className="px-4 py-3.5 border-b border-[#E2E5EC] flex items-center justify-between">
+    <div className="flex-1 flex min-h-0 overflow-hidden bg-[#F4F5F7] dark:bg-[#0F131B]">
+      {/* LEFT COLUMN: Retrieved / Installed Fonts & Document Fonts */}
+      <aside className="w-[310px] shrink-0 bg-white dark:bg-[#161B26] border-r border-[#E2E5EC] dark:border-[#273043] flex flex-col h-full overflow-hidden">
+        <div className="px-4 py-3.5 border-b border-[#E2E5EC] dark:border-[#273043] flex items-center justify-between">
           <div>
-            <h2 className="font-display text-[13px] font-semibold text-[#111827]">
-              Not Installed Fonts
+            <h2 className="font-display text-[13px] font-semibold text-[#111827] dark:text-[#F1F5F9]">
+              Fonts Studio
             </h2>
-            <p className="text-[11px] text-[#6B7280] mt-0.5">
-              Select a font to run Hybrid Retrieval
+            <p className="text-[11px] text-[#6B7280] dark:text-[#94A3B8] mt-0.5">
+              Retrieved hybrid fonts &amp; PDF font audit
             </p>
           </div>
-          <span className="text-xs font-mono tabular-nums text-[#6B7280]">
-            {notInstalledFonts.length}
-          </span>
+          <button
+            type="button"
+            onClick={() => onUploadFontForFamily(undefined)}
+            title="Upload a local .TTF or .OTF font"
+            className="h-7 px-2 text-[11px] font-medium text-[#111827] dark:text-[#F1F5F9] bg-[#F8F9FB] dark:bg-[#1E2534] hover:bg-[#ECEFF4] dark:hover:bg-[#273043] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md inline-flex items-center gap-1 transition-colors shrink-0"
+          >
+            <Upload className="w-3 h-3" />
+            Add Font
+          </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto studio-scroll p-3 space-y-2">
-          {notInstalledFonts.length === 0 ? (
-            <div className="p-4 rounded-lg border border-[#E2E5EC] bg-[#F8F9FB] text-center space-y-3">
-              <CheckCircle2 className="w-6 h-6 text-[#16A34A] mx-auto" />
-              <div className="space-y-1">
-                <p className="text-xs font-semibold text-[#111827]">
-                  All fonts in this PDF are installed
-                </p>
-                <p className="text-[11px] leading-relaxed text-[#6B7280]">
-                  Open a PDF with custom or missing fonts, or load our demo PDF containing an embedded custom brand font subset to test Hybrid Font Retrieval.
-                </p>
-              </div>
-              <div className="space-y-1.5 pt-1">
-                <button
-                  type="button"
-                  disabled={loadingDemo}
-                  onClick={async () => {
-                    setLoadingDemo(true);
-                    try {
-                      await onLoadCustomFontDemoPdf();
-                    } finally {
-                      setLoadingDemo(false);
-                    }
-                  }}
-                  className="w-full h-8 px-3 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 rounded-md flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  {loadingDemo ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <FilePlus2 className="w-3.5 h-3.5" />
-                  )}
-                  Load Custom-Font Demo PDF
-                </button>
-                <button
-                  type="button"
-                  onClick={onTriggerOpenPdf}
-                  className="w-full h-8 px-3 text-xs font-medium text-[#111827] bg-white hover:bg-[#ECEFF4] border border-[#E2E5EC] rounded-md flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  <FolderOpen className="w-3.5 h-3.5" />
-                  Open Local PDF
-                </button>
-              </div>
+        <div className="flex-1 overflow-y-auto studio-scroll p-3 space-y-4">
+          {/* SECTION 1: Already Hybrid-Retrieved & Installed Studio Fonts (always viewable) */}
+          <div className="space-y-1.5">
+            <div className="px-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-[#6B7280] dark:text-[#94A3B8]">
+              <span>Retrieved &amp; Installed ({savedFontFamilies.length})</span>
+              <HardDrive className="w-3 h-3 opacity-70" />
             </div>
-          ) : (
-            notInstalledFonts.map((entry) => {
-              const isSelected = entry.canonicalFamily === selectedFamily;
-              const isCustomInstalled = entry.status === 'custom';
-              return (
-                <button
-                  key={entry.canonicalFamily}
-                  type="button"
-                  onClick={() => handleSelectFont(entry.canonicalFamily)}
-                  className={`w-full text-left p-3 rounded-lg border transition-colors space-y-1.5 ${
-                    isSelected
-                      ? 'border-[#1D4ED8] bg-[#EFF6FF]/60'
-                      : 'border-[#E2E5EC] bg-[#F8F9FB] hover:bg-white hover:border-[#CBD5E1]'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-[#111827] truncate">
-                        {entry.canonicalFamily}
-                      </div>
-                      {entry.rawPdfFonts[0] && (
-                        <div className="text-[10px] font-mono text-[#6B7280] truncate">
-                          {entry.rawPdfFonts[0]}
+
+            {savedFontFamilies.length === 0 ? (
+              <div className="p-3 rounded-lg border border-dashed border-[#E2E5EC] dark:border-[#2C374D] bg-[#F8F9FB] dark:bg-[#1A202E] text-[11px] text-[#6B7280] dark:text-[#94A3B8] leading-relaxed">
+                No hybrid or custom fonts saved yet. Retrieve any missing font below or upload a <span className="font-mono">.ttf/.otf</span> to inspect glyphs and download anytime.
+              </div>
+            ) : (
+              savedFontFamilies.map((group) => {
+                const isSelected =
+                  selectedFamily?.trim().toLowerCase() === group.key ||
+                  (activeSavedGroup?.key === group.key);
+                return (
+                  <button
+                    key={group.key}
+                    type="button"
+                    onClick={() => handleSelectFont(group.familyName)}
+                    className={`w-full text-left p-3 rounded-lg border transition-colors space-y-1.5 ${
+                      isSelected
+                        ? 'border-[var(--color-accent)] bg-[var(--color-accent-tint)]'
+                        : 'border-[#E2E5EC] dark:border-[#2C374D] bg-[#F8F9FB] dark:bg-[#1E2534] hover:bg-white dark:hover:bg-[#232B3D]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#111827] dark:text-[#F1F5F9] truncate">
+                          {group.familyName}
                         </div>
+                        <div className="text-[10px] font-mono text-[#6B7280] dark:text-[#94A3B8] truncate">
+                          {group.assets.length} style{group.assets.length === 1 ? '' : 's'} ·{' '}
+                          {formatBytesShort(group.totalBytes)}
+                        </div>
+                      </div>
+                      <span className="text-[10px] font-medium text-[#16A34A] dark:text-[#4ADE80] shrink-0">
+                        {group.isHybrid ? 'Hybrid' : 'Custom'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-[#4B5563] dark:text-[#94A3B8]">
+                      <span className="inline-flex items-center gap-1 text-[#16A34A] dark:text-[#4ADE80] font-medium">
+                        <CheckCircle2 className="w-3 h-3" />
+                        Saved &amp; Viewable
+                      </span>
+                      <span className="text-[10px] font-mono">
+                        {new Date(group.createdAt).toLocaleDateString()}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          {/* SECTION 2: Not Installed Fonts in Current PDF */}
+          <div className="pt-2 border-t border-[#E2E5EC] dark:border-[#273043] space-y-2">
+            <div className="px-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-[#6B7280] dark:text-[#94A3B8]">
+              <span>Missing in Current PDF ({missingOnlyFonts.length})</span>
+            </div>
+
+            {missingOnlyFonts.length === 0 ? (
+              <div className="p-3.5 rounded-lg border border-[#E2E5EC] dark:border-[#2C374D] bg-[#F8F9FB] dark:bg-[#1E2534] text-center space-y-2.5">
+                <CheckCircle2 className="w-5 h-5 text-[#16A34A] mx-auto" />
+                <div className="space-y-1">
+                  <p className="text-xs font-semibold text-[#111827] dark:text-[#F1F5F9]">
+                    No missing fonts in this PDF
+                  </p>
+                  <p className="text-[11px] leading-relaxed text-[#6B7280] dark:text-[#94A3B8]">
+                    Open a PDF with embedded custom fonts or load our demo PDF to test Hybrid Font Retrieval.
+                  </p>
+                </div>
+                <div className="space-y-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={loadingDemo}
+                    onClick={async () => {
+                      setLoadingDemo(true);
+                      try {
+                        await onLoadCustomFontDemoPdf();
+                      } finally {
+                        setLoadingDemo(false);
+                      }
+                    }}
+                    className="w-full h-8 px-3 text-xs font-medium text-white bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] disabled:opacity-50 rounded-md flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    {loadingDemo ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FilePlus2 className="w-3.5 h-3.5" />
+                    )}
+                    Load Custom-Font Demo PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onTriggerOpenPdf}
+                    className="w-full h-8 px-3 text-xs font-medium text-[#111827] dark:text-[#F1F5F9] bg-white dark:bg-[#161B26] hover:bg-[#ECEFF4] dark:hover:bg-[#273043] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    Open Local PDF
+                  </button>
+                </div>
+              </div>
+            ) : (
+              missingOnlyFonts.map((entry) => {
+                const isSelected =
+                  entry.canonicalFamily.trim().toLowerCase() ===
+                  (selectedFamily || '').trim().toLowerCase();
+                return (
+                  <button
+                    key={entry.canonicalFamily}
+                    type="button"
+                    onClick={() => handleSelectFont(entry.canonicalFamily)}
+                    className={`w-full text-left p-3 rounded-lg border transition-colors space-y-1.5 ${
+                      isSelected
+                        ? 'border-[var(--color-accent)] bg-[var(--color-accent-tint)]'
+                        : 'border-[#E2E5EC] dark:border-[#2C374D] bg-[#F8F9FB] dark:bg-[#1E2534] hover:bg-white dark:hover:bg-[#232B3D]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#111827] dark:text-[#F1F5F9] truncate">
+                          {entry.canonicalFamily}
+                        </div>
+                        {entry.rawPdfFonts[0] && (
+                          <div className="text-[10px] font-mono text-[#6B7280] dark:text-[#94A3B8] truncate">
+                            {entry.rawPdfFonts[0]}
+                          </div>
+                        )}
+                      </div>
+                      <span className="text-[10px] font-mono tabular-nums text-[#6B7280] dark:text-[#94A3B8] shrink-0">
+                        {entry.blockCount} blk
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="inline-flex items-center gap-1 font-medium text-[#B45309] dark:text-[#FBBF24]">
+                        <AlertTriangle className="w-3 h-3" />
+                        Not Installed
+                      </span>
+                      {entry.isEmbeddedInPdf && (
+                        <span className="text-[10px] font-mono text-[#4B5563] dark:text-[#94A3B8]">
+                          Embedded
+                        </span>
                       )}
                     </div>
-                    <span className="text-[10px] font-mono tabular-nums text-[#6B7280] shrink-0">
-                      {entry.blockCount} blk
-                    </span>
-                  </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
 
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span
-                      className={`inline-flex items-center gap-1 font-medium ${
-                        isCustomInstalled ? 'text-[#16A34A]' : 'text-[#B45309]'
-                      }`}
-                    >
-                      {isCustomInstalled ? (
-                        <CheckCircle2 className="w-3 h-3" />
-                      ) : (
-                        <AlertTriangle className="w-3 h-3" />
-                      )}
-                      {isCustomInstalled ? 'Hybrid / Custom Ready' : 'Not Installed'}
-                    </span>
-                    {entry.isEmbeddedInPdf && (
-                      <span className="text-[10px] font-mono text-[#4B5563]">Embedded</span>
-                    )}
-                  </div>
-                </button>
-              );
-            })
-          )}
-
-          {/* Other detected fonts (available for inspection if user clicks) */}
+          {/* SECTION 3: Other detected fonts in current PDF */}
           {otherFonts.length > 0 && (
-            <div className="pt-4 mt-2 border-t border-[#E2E5EC] space-y-1.5">
-              <div className="px-1 text-[10px] font-semibold uppercase tracking-wide text-[#6B7280]">
-                Available Fonts in File ({otherFonts.length})
+            <div className="pt-3 border-t border-[#E2E5EC] dark:border-[#273043] space-y-1.5">
+              <div className="px-1 text-[10px] font-semibold uppercase tracking-wide text-[#6B7280] dark:text-[#94A3B8]">
+                Other Fonts in File ({otherFonts.length})
               </div>
               {otherFonts.map((entry) => {
-                const isSelected = entry.canonicalFamily === selectedFamily;
+                const isSelected =
+                  entry.canonicalFamily.trim().toLowerCase() ===
+                  (selectedFamily || '').trim().toLowerCase();
                 return (
                   <button
                     key={entry.canonicalFamily}
@@ -836,12 +1056,12 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
                     onClick={() => handleSelectFont(entry.canonicalFamily)}
                     className={`w-full text-left px-2.5 py-2 rounded-md border text-xs transition-colors flex items-center justify-between gap-2 ${
                       isSelected
-                        ? 'border-[#1D4ED8] bg-[#EFF6FF]/60 text-[#111827]'
-                        : 'border-transparent hover:bg-[#F8F9FB] text-[#4B5563]'
+                        ? 'border-[var(--color-accent)] bg-[var(--color-accent-tint)] text-[#111827] dark:text-[#F1F5F9]'
+                        : 'border-transparent hover:bg-[#F8F9FB] dark:hover:bg-[#1E2534] text-[#4B5563] dark:text-[#94A3B8]'
                     }`}
                   >
                     <span className="truncate font-medium">{entry.canonicalFamily}</span>
-                    <span className="text-[10px] font-mono text-[#6B7280] shrink-0">
+                    <span className="text-[10px] font-mono text-[#6B7280] dark:text-[#94A3B8] shrink-0">
                       {entry.status === 'standard'
                         ? 'PDF Std'
                         : entry.status === 'web'
@@ -855,71 +1075,68 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
           )}
         </div>
 
-        {/* Quick Demo Loader Footer when fonts already exist */}
-        {notInstalledFonts.length > 0 && (
-          <div className="p-3 border-t border-[#E2E5EC] bg-[#F8F9FB]">
-            <button
-              type="button"
-              onClick={onReturnToEditor}
-              className="w-full h-8 px-3 text-xs font-medium text-[#111827] bg-white hover:bg-[#ECEFF4] border border-[#E2E5EC] rounded-md transition-colors"
-            >
-              Back to PDF Editor
-            </button>
-          </div>
-        )}
+        <div className="p-3 border-t border-[#E2E5EC] dark:border-[#273043] bg-[#F8F9FB] dark:bg-[#1A202E]">
+          <button
+            type="button"
+            onClick={onReturnToEditor}
+            className="w-full h-8 px-3 text-xs font-medium text-[#111827] dark:text-[#F1F5F9] bg-white dark:bg-[#161B26] hover:bg-[#ECEFF4] dark:hover:bg-[#273043] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md transition-colors"
+          >
+            Back to PDF Editor
+          </button>
+        </div>
       </aside>
 
-      {/* MAIN STAGE: Hybrid Font Retrieval & AI Missing-Glyph Synthesizer */}
+      {/* MAIN STAGE: Saved Font Viewer & Hybrid Font Retrieval Workbench */}
       <main className="flex-1 flex flex-col min-w-0 overflow-y-auto studio-scroll">
-        {!activeAuditEntry ? (
+        {!activeAuditEntry && !activeSavedGroup ? (
           <div className="flex-1 flex items-center justify-center p-10">
             <div className="max-w-md text-center space-y-3">
               <Type className="w-8 h-8 text-[#9CA3AF] mx-auto" />
-              <h3 className="font-display text-base font-semibold text-[#111827]">
-                Select a not-installed font to begin
+              <h3 className="font-display text-base font-semibold text-[#111827] dark:text-[#F1F5F9]">
+                Select a font to inspect or retrieve
               </h3>
-              <p className="text-xs leading-relaxed text-[#6B7280]">
-                Hybrid Text Retrieval extracts every real vector letter embedded inside the PDF, maps out which letters and signs are missing, lets a recommended OpenRouter AI model synthesize the missing outlines, and compiles a usable <span className="font-mono">.otf</span> font file for both Folio and export.
+              <p className="text-xs leading-relaxed text-[#6B7280] dark:text-[#94A3B8]">
+                View any previously retrieved hybrid font with full glyph maps and <span className="font-mono">.otf</span> downloads, or run Hybrid Text Retrieval on a missing font from your PDF.
               </p>
             </div>
           </div>
-        ) : !retrieval ? (
-          /* PRE-RETRIEVAL LANDING VIEW FOR SELECTED FONT */
+        ) : !retrieval && activeAuditEntry ? (
+          /* PRE-RETRIEVAL LANDING VIEW FOR MISSING PDF FONT */
           <div className="max-w-3xl w-full mx-auto px-8 py-10 space-y-6">
-            <div className="bg-white border border-[#E2E5EC] rounded-xl p-6 space-y-5">
+            <div className="bg-white dark:bg-[#161B26] border border-[#E2E5EC] dark:border-[#273043] rounded-xl p-6 space-y-5">
               <div className="flex items-start justify-between gap-4">
                 <div className="space-y-1">
-                  <div className="text-[11px] font-medium text-[#6B7280]">
+                  <div className="text-[11px] font-medium text-[#6B7280] dark:text-[#94A3B8]">
                     Selected Document Font
                   </div>
-                  <h1 className="font-display text-xl font-bold text-[#111827] tracking-tight">
+                  <h1 className="font-display text-xl font-bold text-[#111827] dark:text-[#F1F5F9] tracking-tight">
                     {activeAuditEntry.canonicalFamily}
                   </h1>
-                  <div className="text-xs font-mono text-[#6B7280]">
+                  <div className="text-xs font-mono text-[#6B7280] dark:text-[#94A3B8]">
                     {activeAuditEntry.rawPdfFonts.join(' · ') || activeAuditEntry.canonicalFamily}
                     {activeAuditEntry.isEmbeddedInPdf ? ' · Embedded font stream detected' : ''}
                   </div>
                 </div>
-                <span className="text-xs font-mono tabular-nums text-[#6B7280] shrink-0">
+                <span className="text-xs font-mono tabular-nums text-[#6B7280] dark:text-[#94A3B8] shrink-0">
                   Used in {activeAuditEntry.blockCount} text block
                   {activeAuditEntry.blockCount === 1 ? '' : 's'}
                 </span>
               </div>
 
-              <p className="text-xs leading-relaxed text-[#4B5563]">
+              <p className="text-xs leading-relaxed text-[#4B5563] dark:text-[#CBD5E1]">
                 {activeAuditEntry.installAdvice}
               </p>
 
               {/* Hybrid Retrieval Mode Callout Card */}
-              <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF]/60 p-4 space-y-3">
+              <div className="rounded-lg border border-[#BFDBFE] dark:border-[#1E3A8A] bg-[#EFF6FF]/60 dark:bg-[#172554]/30 p-4 space-y-3">
                 <div className="flex items-start gap-3">
-                  <Wand2 className="w-5 h-5 text-[#1D4ED8] shrink-0 mt-0.5" />
+                  <Wand2 className="w-5 h-5 text-[var(--color-accent)] shrink-0 mt-0.5" />
                   <div className="space-y-1">
-                    <h2 className="text-sm font-semibold text-[#111827]">
+                    <h2 className="text-sm font-semibold text-[#111827] dark:text-[#F1F5F9]">
                       Hybrid Text Retrieval Mode
                     </h2>
-                    <p className="text-xs leading-relaxed text-[#374151]">
-                      Pulls every existing letter and symbol directly from inside this PDF, highlights which characters and signs are missing, lets a recommended OpenRouter AI model synthesize matching outlines for the missing glyphs, and compiles a real installable <span className="font-mono">.otf</span> font file for Folio and export.
+                    <p className="text-xs leading-relaxed text-[#374151] dark:text-[#CBD5E1]">
+                      Pulls every existing letter and symbol directly from inside this PDF, highlights which characters and signs are missing, lets your connected OpenRouter model synthesize matching outlines, and saves a real installable <span className="font-mono">.otf</span> font family in Folio.
                     </p>
                   </div>
                 </div>
@@ -929,7 +1146,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
                     type="button"
                     disabled={retrieving}
                     onClick={handleRunHybridRetrieval}
-                    className="h-9 px-4 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 rounded-md inline-flex items-center gap-2 transition-colors"
+                    className="h-9 px-4 text-xs font-medium text-white bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] disabled:opacity-50 rounded-md inline-flex items-center gap-2 transition-colors"
                   >
                     {retrieving ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -944,9 +1161,9 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => onUploadFontForFamily(activeAuditEntry.canonicalFamily)}
-                    className="h-9 px-3.5 text-xs font-medium text-[#111827] bg-white hover:bg-[#F8F9FB] border border-[#E2E5EC] rounded-md inline-flex items-center gap-1.5 transition-colors"
+                    className="h-9 px-3.5 text-xs font-medium text-[#111827] dark:text-[#F1F5F9] bg-white dark:bg-[#1E2534] hover:bg-[#F8F9FB] dark:hover:bg-[#273043] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md inline-flex items-center gap-1.5 transition-colors"
                   >
-                    <Upload className="w-3.5 h-3.5 text-[#4B5563]" />
+                    <Upload className="w-3.5 h-3.5 text-[#4B5563] dark:text-[#94A3B8]" />
                     Or Upload Original .TTF / .OTF
                   </button>
                 </div>
@@ -956,69 +1173,167 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
                 <div className="text-xs text-[#16A34A] flex items-center gap-1.5">
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
                   <span>
-                    Currently bound to <span className="font-mono">{existingInstalledCustom.fileName}</span>. You can still run Hybrid Retrieval to rebuild or export an updated .OTF file.
+                    Currently bound to <span className="font-mono">{existingInstalledCustom.fileName}</span>.
                   </span>
                 </div>
               )}
             </div>
           </div>
-        ) : (
-          /* ACTIVE HYBRID RETRIEVAL + AI SYNTHESIS WORKBENCH */
+        ) : retrieval ? (
+          /* ACTIVE HYBRID RETRIEVAL / SAVED FONT INSPECTOR WORKBENCH */
           <div className="max-w-5xl w-full mx-auto px-7 py-6 space-y-5">
             {/* Top Font Header & Actions */}
-            <div className="bg-white border border-[#E2E5EC] rounded-xl p-5 space-y-4">
+            <div className="bg-white dark:bg-[#161B26] border border-[#E2E5EC] dark:border-[#273043] rounded-xl p-5 space-y-4">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h1 className="font-display text-lg font-bold text-[#111827] tracking-tight">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h1 className="font-display text-lg font-bold text-[#111827] dark:text-[#F1F5F9] tracking-tight">
                       {retrieval.canonicalFamily}
                     </h1>
-                    <span className="text-[11px] font-mono text-[#6B7280]">
-                      UPM {retrieval.metrics.unitsPerEm} · Cap {retrieval.metrics.capHeight} · x-h{' '}
+                    {activeSavedGroup && (
+                      <span className="text-[11px] font-medium text-[#16A34A] dark:text-[#4ADE80]">
+                        · {activeSavedGroup.isHybrid ? 'Saved Hybrid Font' : 'Installed Studio Font'}
+                      </span>
+                    )}
+                    <span className="text-[11px] font-mono text-[#6B7280] dark:text-[#94A3B8]">
+                      UPM {retrieval.metrics.unitsPerEm} · Asc {retrieval.metrics.ascender} · Desc{' '}
+                      {retrieval.metrics.descender} · Cap {retrieval.metrics.capHeight} · x-h{' '}
                       {retrieval.metrics.xHeight}
                     </span>
                   </div>
-                  <p className="text-xs text-[#4B5563]">{retrieval.embeddedSourceNote}</p>
+                  <p className="text-xs text-[#4B5563] dark:text-[#CBD5E1]">
+                    {retrieval.embeddedSourceNote}
+                  </p>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handleRunHybridRetrieval}
-                    disabled={retrieving || synthesizing}
-                    title="Re-scan PDF font streams"
-                    className="h-8 px-2.5 text-xs font-medium text-[#4B5563] hover:text-[#111827] bg-[#F8F9FB] hover:bg-[#ECEFF4] border border-[#E2E5EC] rounded-md inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${retrieving ? 'animate-spin' : ''}`} />
-                    Re-scan
-                  </button>
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  {activeAuditEntry && (
+                    <button
+                      type="button"
+                      onClick={handleRunHybridRetrieval}
+                      disabled={retrieving || synthesizing}
+                      title="Re-scan embedded font streams in the current PDF"
+                      className="h-8 px-2.5 text-xs font-medium text-[#4B5563] dark:text-[#CBD5E1] hover:text-[#111827] dark:hover:text-white bg-[#F8F9FB] dark:bg-[#1E2534] hover:bg-[#ECEFF4] dark:hover:bg-[#273043] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${retrieving ? 'animate-spin' : ''}`} />
+                      Re-scan PDF
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleExportOtf}
                     disabled={stats.pdfCount + stats.aiCount + stats.extraPdfCount === 0}
-                    className="h-8 px-3 text-xs font-medium text-[#111827] bg-white hover:bg-[#F8F9FB] disabled:opacity-40 border border-[#D4DAE4] rounded-md inline-flex items-center gap-1.5 transition-colors"
+                    className="h-8 px-3 text-xs font-medium text-[#111827] dark:text-[#F1F5F9] bg-white dark:bg-[#1E2534] hover:bg-[#F8F9FB] dark:hover:bg-[#273043] disabled:opacity-40 border border-[#D4DAE4] dark:border-[#334155] rounded-md inline-flex items-center gap-1.5 transition-colors"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    Export .OTF
+                    Download .OTF
                   </button>
+                  {activeSavedGroup && activeSavedGroup.assets.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadAllSavedStyles}
+                      className="h-8 px-3 text-xs font-medium text-[#111827] dark:text-[#F1F5F9] bg-[#F8F9FB] dark:bg-[#1E2534] hover:bg-[#ECEFF4] dark:hover:bg-[#273043] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      All Styles ({activeSavedGroup.assets.length})
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleInstallCompiledFont}
                     disabled={installing || stats.anyStyleGlyphCount === 0}
-                    className="h-8 px-3.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-40 rounded-md inline-flex items-center gap-1.5 transition-colors"
+                    className="h-8 px-3.5 text-xs font-medium text-white bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] disabled:opacity-40 rounded-md inline-flex items-center gap-1.5 transition-colors"
                   >
                     {installing ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
                       <Check className="w-3.5 h-3.5" />
                     )}
-                    Use Font in Editor
+                    {activeSavedGroup ? 'Save & Update Font' : 'Use Font in Editor'}
                   </button>
                 </div>
               </div>
 
+              {/* Saved Hybrid / Installed Font Package Info Strip */}
+              {activeSavedGroup && (
+                <div className="rounded-lg border border-[#E2E5EC] dark:border-[#2C374D] bg-[#F8F9FB] dark:bg-[#1A202E] p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[#4B5563] dark:text-[#CBD5E1]">
+                      <span>
+                        <strong className="text-[#111827] dark:text-[#F1F5F9]">Files:</strong>{' '}
+                        <span className="font-mono tabular-nums">
+                          {activeSavedGroup.assets.length}
+                        </span>{' '}
+                        ({formatBytesShort(activeSavedGroup.totalBytes)})
+                      </span>
+                      <span>
+                        <strong className="text-[#111827] dark:text-[#F1F5F9]">Saved:</strong>{' '}
+                        {new Date(activeSavedGroup.createdAt).toLocaleString()}
+                      </span>
+                      {activeSavedGroup.sourceDocTitle && (
+                        <span>
+                          <strong className="text-[#111827] dark:text-[#F1F5F9]">Source PDF:</strong>{' '}
+                          {activeSavedGroup.sourceDocTitle}
+                        </span>
+                      )}
+                      {activeSavedGroup.boundPdfFamilies.length > 0 && (
+                        <span>
+                          <strong className="text-[#111827] dark:text-[#F1F5F9]">Bound to:</strong>{' '}
+                          <span className="font-mono">
+                            {activeSavedGroup.boundPdfFamilies.join(', ')}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ids = activeSavedGroup.assets.map((a) => a.id);
+                        await onDeleteCustomFontFamily(ids, activeSavedGroup.familyName);
+                        hydratedKeyRef.current = null;
+                        setRetrieval(null);
+                      }}
+                      className="text-[11px] font-medium text-[#DC2626] dark:text-[#F87171] hover:underline inline-flex items-center gap-1 shrink-0"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Remove Saved Font
+                    </button>
+                  </div>
+
+                  {/* Per-style downloadable file list */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {activeSavedGroup.assets.map((asset) => {
+                      const styleTag =
+                        (asset.fontWeight || 400) >= 600 && asset.fontStyle === 'italic'
+                          ? 'Bold Italic'
+                          : (asset.fontWeight || 400) >= 600
+                          ? 'Bold'
+                          : asset.fontStyle === 'italic'
+                          ? 'Italic'
+                          : 'Regular';
+                      return (
+                        <button
+                          key={asset.id}
+                          type="button"
+                          onClick={() => triggerOtfDownload(asset.bytes, asset.fileName)}
+                          title={`Download ${asset.fileName}`}
+                          className="h-7 px-2.5 text-[11px] font-mono text-[#111827] dark:text-[#F1F5F9] bg-white dark:bg-[#161B26] hover:bg-[#EFF6FF] dark:hover:bg-[#232B3D] border border-[#E2E5EC] dark:border-[#2C374D] rounded inline-flex items-center gap-1.5 transition-colors"
+                        >
+                          <Download className="w-3 h-3 text-[var(--color-accent)]" />
+                          <span>{asset.fileName}</span>
+                          <span className="text-[10px] text-[#6B7280] dark:text-[#94A3B8]">
+                            ({styleTag} · {formatBytesShort(asset.bytes.byteLength)})
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Detected Formatting Styles Isolation Strip */}
-              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-[#ECEFF4]">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-[#ECEFF4] dark:border-[#273043]">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-[11px] font-medium text-[#6B7280] mr-1">
                     Formatting Style:
@@ -1154,95 +1469,66 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
               )}
             </div>
 
-            {/* AI Missing-Glyph Synthesis Control Bar */}
-            <div className="bg-white border border-[#E2E5EC] rounded-xl p-5 space-y-3.5">
+            {/* AI Missing-Glyph Synthesis Control Bar (OpenRouter only) */}
+            <div className="bg-white dark:bg-[#161B26] border border-[#E2E5EC] dark:border-[#273043] rounded-xl p-5 space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="font-display text-[13px] font-semibold text-[#111827]">
+                  <h2 className="font-display text-[13px] font-semibold text-[#111827] dark:text-[#F1F5F9]">
                     AI Missing-Glyph Synthesizer ({FONT_STYLE_LABELS[activeStyle]})
                   </h2>
-                  <p className="text-[11px] text-[#6B7280] mt-0.5">
+                  <p className="text-[11px] text-[#6B7280] dark:text-[#94A3B8] mt-0.5">
                     {activeStyle === 'regular'
-                      ? 'Synthesizes uniform Standard Regular (unformatted, non-bold, upright) outlines matched to your isolated PDF glyph geometry.'
-                      : `Synthesizes uniform ${FONT_STYLE_LABELS[activeStyle]} outlines strictly matched to this formatting style.`}
+                      ? 'Synthesizes uniform Standard Regular (unformatted, non-bold, upright) outlines matched to your isolated PDF glyph geometry via OpenRouter.'
+                      : `Synthesizes uniform ${FONT_STYLE_LABELS[activeStyle]} outlines strictly matched to this formatting style via OpenRouter.`}
                   </p>
                 </div>
 
-                {/* Provider toggle */}
-                <div className="flex items-center gap-2">
-                  <div className="grid grid-cols-2 h-8 bg-[#F8F9FB] border border-[#E2E5EC] rounded-md p-0.5 gap-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setAiProvider('openrouter')}
-                      className={`px-2.5 rounded font-medium transition-colors whitespace-nowrap ${
-                        aiProvider === 'openrouter'
-                          ? 'bg-white text-[#111827] shadow-xs'
-                          : 'text-[#6B7280] hover:text-[#111827]'
-                      }`}
-                    >
-                      OpenRouter{openrouterConnected ? ' · On' : ''}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAiProvider('builtin')}
-                      className={`px-2.5 rounded font-medium transition-colors whitespace-nowrap ${
-                        aiProvider === 'builtin'
-                          ? 'bg-white text-[#111827] shadow-xs'
-                          : 'text-[#6B7280] hover:text-[#111827]'
-                      }`}
-                    >
-                      Built-in Model
-                    </button>
-                  </div>
-                </div>
+                <span className="text-[11px] font-medium text-[#6B7280] dark:text-[#94A3B8]">
+                  OpenRouter{openrouterConnected ? ' · Connected' : ' · Not connected'}
+                </span>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                {aiProvider === 'openrouter' ? (
-                  openrouterConnected ? (
-                    <div className="flex-1 min-w-[260px]">
-                      <select
-                        value={aiModel}
-                        onChange={(e) => setAiModel(e.target.value)}
-                        aria-label="Select OpenRouter AI model for glyph synthesis"
-                        className="w-full h-9 px-2.5 text-xs bg-[#F8F9FB] border border-[#E2E5EC] rounded-md text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
-                      >
-                        <optgroup label="Recommended for Vector Glyph Geometry">
-                          {availableOpenRouterModels.recommended.map((m) => (
+                {openrouterConnected ? (
+                  <div className="flex-1 min-w-[260px]">
+                    <select
+                      value={aiModel}
+                      onChange={(e) => handleSelectAiModel(e.target.value)}
+                      aria-label="Select OpenRouter AI model for glyph synthesis"
+                      className="w-full h-9 px-2.5 text-xs bg-[#F8F9FB] dark:bg-[#1E2534] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md text-[#111827] dark:text-[#F1F5F9] focus:outline-none focus:border-[var(--color-accent)]"
+                    >
+                      <optgroup label="Recommended for Vector Glyph Geometry">
+                        {availableOpenRouterModels.recommended.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label} — {m.reason}
+                          </option>
+                        ))}
+                      </optgroup>
+                      {availableOpenRouterModels.extras.length > 0 && (
+                        <optgroup label="Other OpenRouter Models">
+                          {availableOpenRouterModels.extras.map((m) => (
                             <option key={m.id} value={m.id}>
-                              {m.label} — {m.reason}
+                              {m.label} ({m.id})
                             </option>
                           ))}
                         </optgroup>
-                        {availableOpenRouterModels.extras.length > 0 && (
-                          <optgroup label="Other OpenRouter Models">
-                            {availableOpenRouterModels.extras.map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.label} ({m.id})
-                              </option>
-                            ))}
-                          </optgroup>
-                        )}
-                      </select>
-                    </div>
-                  ) : (
-                    <div className="flex-1 min-w-[260px] flex items-center justify-between gap-3 px-3 py-2 rounded-md bg-[#F8F9FB] border border-[#E2E5EC] text-xs text-[#4B5563]">
-                      <span>
-                        Connect OpenRouter for <strong className="text-[#111827]">Claude Sonnet 5.5</strong> (recommended for crisp vector glyph paths), or use Built-in Model.
-                      </span>
-                      <button
-                        type="button"
-                        onClick={onConnectOpenRouter}
-                        className="h-7 px-2.5 text-[11px] font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
-                      >
-                        <ExternalLink className="w-3 h-3" />
-                        Connect OpenRouter
-                      </button>
-                    </div>
-                  )
+                      )}
+                    </select>
+                  </div>
                 ) : (
-                  <div className="flex-1 min-w-[260px] px-3 py-2 rounded-md bg-[#F8F9FB] border border-[#E2E5EC] text-xs text-[#4B5563]">
-                    Using built-in zero-setup model for vector glyph synthesis. Switch to OpenRouter + Claude Sonnet 5.5 for highest Bezier accuracy.
+                  <div className="flex-1 min-w-[260px] flex items-center justify-between gap-3 px-3 py-2 rounded-md bg-[#F8F9FB] dark:bg-[#1E2534] border border-[#E2E5EC] dark:border-[#2C374D] text-xs text-[#4B5563] dark:text-[#CBD5E1]">
+                    <span>
+                      Connect OpenRouter to synthesize missing glyphs (recommended:{' '}
+                      <strong className="text-[#111827] dark:text-[#F1F5F9]">Claude Sonnet 5.5</strong>). Connection is saved automatically.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onConnectOpenRouter}
+                      className="h-7 px-2.5 text-[11px] font-medium text-white bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] rounded inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      Connect OpenRouter
+                    </button>
                   </div>
                 )}
 
@@ -1262,9 +1548,9 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
                     {selectedMissingChars.size > 0 && (
                       <button
                         type="button"
-                        disabled={aiProvider === 'openrouter' && !openrouterConnected}
+                        disabled={!openrouterConnected}
                         onClick={() => runSynthesisForChars(Array.from(selectedMissingChars))}
-                        className="h-9 px-3 text-xs font-medium text-[#1D4ED8] bg-[#EFF6FF] hover:bg-[#DBEAFE] disabled:opacity-40 border border-[#BFDBFE] rounded-md inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                        className="h-9 px-3 text-xs font-medium text-[var(--color-accent)] bg-[var(--color-accent-tint)] disabled:opacity-40 border border-[#BFDBFE] dark:border-[#1E3A8A] rounded-md inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
                         Fill Selected ({selectedMissingChars.size})
@@ -1272,12 +1558,9 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
                     )}
                     <button
                       type="button"
-                      disabled={
-                        stats.missingCount === 0 ||
-                        (aiProvider === 'openrouter' && !openrouterConnected)
-                      }
+                      disabled={stats.missingCount === 0 || !openrouterConnected}
                       onClick={() => runSynthesisForChars(stats.missingList)}
-                      className="h-9 px-4 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-40 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                      className="h-9 px-4 text-xs font-medium text-white bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] disabled:opacity-40 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
                     >
                       <Wand2 className="w-3.5 h-3.5" />
                       {stats.missingCount === 0
@@ -1289,7 +1572,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
               </div>
 
               {synthProgress && (
-                <div className="flex items-center gap-2 text-xs text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded-md px-3 py-2">
+                <div className="flex items-center gap-2 text-xs text-[var(--color-accent)] bg-[var(--color-accent-tint)] border border-[#BFDBFE] dark:border-[#1E3A8A] rounded-md px-3 py-2">
                   <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                   <span>{synthProgress}</span>
                 </div>
@@ -1424,11 +1707,9 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
                   {focusedGlyph.origin !== 'pdf' && (
                     <button
                       type="button"
-                      disabled={
-                        synthesizing || (aiProvider === 'openrouter' && !openrouterConnected)
-                      }
+                      disabled={synthesizing || !openrouterConnected}
                       onClick={() => runSynthesisForChars([focusedGlyph.char])}
-                      className="h-7 px-2.5 text-[11px] font-medium text-[#1D4ED8] bg-white hover:bg-[#EFF6FF] disabled:opacity-40 border border-[#BFDBFE] rounded inline-flex items-center gap-1 transition-colors"
+                      className="h-7 px-2.5 text-[11px] font-medium text-[var(--color-accent)] bg-white dark:bg-[#161B26] hover:bg-[var(--color-accent-tint)] disabled:opacity-40 border border-[#BFDBFE] dark:border-[#1E3A8A] rounded inline-flex items-center gap-1 transition-colors"
                     >
                       <RefreshCw className="w-3 h-3" />
                       {focusedGlyph.origin === 'ai' ? 'Regenerate Glyph' : 'Synthesize This Glyph'}
@@ -1533,7 +1814,7 @@ export const MissingFontsWorkspace: React.FC<MissingFontsWorkspaceProps> = ({
               </div>
             </div>
           </div>
-        )}
+        ) : null}
       </main>
     </div>
   );

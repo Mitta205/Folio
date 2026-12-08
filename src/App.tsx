@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Download, Loader2, SlidersHorizontal, Sparkles, Upload, X } from 'lucide-react';
 import {
   AssistantMessage,
   AssistantStatusResponse,
   CustomFontAsset,
+  HistoryEntry,
+  HybridFontMetadata,
   NoteOverlay,
   OverlayItem,
   PageDescriptor,
@@ -15,6 +17,7 @@ import {
   StoredDocumentSummary,
   StudioDocument,
   StudioMode,
+  StudioSettings,
   TextBlock,
   ToastMessage,
   ToolType,
@@ -52,15 +55,25 @@ import {
 } from './components/PdfPageCanvas';
 import { StudioToolbar } from './components/StudioToolbar';
 import { LeftRailTab, LeftStudioRail } from './components/LeftStudioRail';
-import { FormatInspector } from './components/FormatInspector';
+import { EyedropperTarget, FormatInspector } from './components/FormatInspector';
 import { AssistantPanel } from './components/AssistantPanel';
 import { SignatureModal } from './components/SignatureModal';
 import { OrganizePagesView } from './components/OrganizePagesView';
 import { MissingFontsWorkspace } from './components/MissingFontsWorkspace';
+import { SettingsWorkspace } from './components/SettingsWorkspace';
+import { HistoryPanel } from './components/HistoryPanel';
 import { FindReplaceBar } from './components/FindReplaceBar';
 import { generateCustomFontDemoPdfBytes } from './lib/fontForgeEngine';
-
-const MAX_HISTORY = 40;
+import {
+  DEFAULT_STUDIO_SETTINGS,
+  applyStudioAppearance,
+  loadSavedOpenRouterModel,
+  loadSavedOpenRouterToken,
+  loadStudioSettings,
+  saveOpenRouterModel,
+  saveOpenRouterToken,
+  saveStudioSettings,
+} from './lib/settings';
 
 function clonePages(pages: PageDescriptor[]): PageDescriptor[] {
   return pages.map((p) => ({
@@ -82,7 +95,14 @@ function clonePages(pages: PageDescriptor[]): PageDescriptor[] {
 }
 
 export default function App() {
+  const [settings, setSettings] = useState<StudioSettings>(() => loadStudioSettings());
+  const settingsRef = useRef<StudioSettings>(settings);
+  settingsRef.current = settings;
+
   const [doc, setDoc] = useState<StudioDocument | null>(null);
+  const docRef = useRef<StudioDocument | null>(null);
+  docRef.current = doc;
+
   const [bootLoading, setBootLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving'>('saved');
@@ -90,7 +110,13 @@ export default function App() {
   // Navigation & workspace chrome state
   const [mode, setMode] = useState<StudioMode>('edit');
   const [activeTool, setActiveTool] = useState<ToolType>('editText');
-  const [zoom, setZoom] = useState(1.15);
+  const [zoom, setZoom] = useState<number>(() =>
+    typeof settings.defaultZoom === 'number' ? settings.defaultZoom : 1.15
+  );
+  const zoomRef = useRef<number>(zoom);
+  zoomRef.current = zoom;
+  const appliedInitialFitRef = useRef(false);
+
   const [leftRailOpen, setLeftRailOpen] = useState(true);
   const [leftRailTab, setLeftRailTab] = useState<LeftRailTab>('pages');
   const [rightInspectorOpen, setRightInspectorOpen] = useState(true);
@@ -102,6 +128,7 @@ export default function App() {
   const [editingBlockId, setEditingBlockId] = useState<string | null>(null);
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
   const [eyedropperActive, setEyedropperActive] = useState(false);
+  const [eyedropperTarget, setEyedropperTarget] = useState<EyedropperTarget>('text');
   const [pendingAsset, setPendingAsset] = useState<PendingPlacementAsset | null>(null);
   const [signatureModalOpen, setSignatureModalOpen] = useState(false);
   const [savedSignatures, setSavedSignatures] = useState<SavedSignature[]>([]);
@@ -110,18 +137,26 @@ export default function App() {
   const [isDragOverFile, setIsDragOverFile] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Assistant & OpenRouter OAuth PKCE session state (opaque token held strictly in memory)
-  const [openrouterSessionToken, setOpenrouterSessionToken] = useState<string | null>(null);
+  // Assistant & OpenRouter OAuth PKCE session state (opaque session token persisted in localStorage)
+  const [openrouterSessionToken, setOpenrouterSessionToken] = useState<string | null>(() =>
+    loadSavedOpenRouterToken()
+  );
   const [assistantStatus, setAssistantStatus] = useState<AssistantStatusResponse | null>(null);
-  const [assistantProvider, setAssistantProvider] = useState<'openrouter' | 'builtin'>('builtin');
-  const [openrouterModel, setOpenrouterModel] = useState('deepseek/deepseek-v4.1-flash');
+  const [openrouterModel, setOpenrouterModel] = useState<string>(() =>
+    loadSavedOpenRouterModel('deepseek/deepseek-v4.1-flash')
+  );
   const [assistantMessages, setAssistantMessages] = useState<AssistantMessage[]>([]);
   const [assistantBusy, setAssistantBusy] = useState(false);
   const [assistantError, setAssistantError] = useState<string | null>(null);
 
-  // Undo / Redo history stacks (store snapshots of doc.pages)
-  const [pastPages, setPastPages] = useState<PageDescriptor[][]>([]);
-  const [futurePages, setFuturePages] = useState<PageDescriptor[][]>([]);
+  // Named History timeline (coupled with Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y and on-screen HistoryPanel)
+  const [historyState, setHistoryState] = useState<{
+    entries: HistoryEntry[];
+    index: number;
+  }>({ entries: [], index: -1 });
+  const historyStateRef = useRef(historyState);
+  historyStateRef.current = historyState;
+  const [historyCollapsed, setHistoryCollapsed] = useState(false);
 
   // Find & Replace state
   const [findOpen, setFindOpen] = useState(false);
@@ -130,21 +165,29 @@ export default function App() {
   const [matchCase, setMatchCase] = useState(false);
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
 
-  // Tool default styling
+  // Tool default styling (including Pen, Marker, Pencil, Eraser, and customizable shape colors)
   const [toolDefaults, setToolDefaults] = useState<ActiveToolDefaults>({
     markupColor: '#FACC15',
     inkColor: '#1E3A8A',
     inkWidth: 2.5,
+    markerColor: '#FACC15',
+    markerWidth: 14,
+    markerOpacity: 0.42,
+    pencilColor: '#374151',
+    pencilWidth: 1.5,
+    eraserRadius: 14,
     shapeStrokeColor: '#1D4ED8',
     shapeFillColor: 'transparent',
     shapeStrokeWidth: 2,
+    shapeOpacity: 1,
     noteColor: '#D97706',
     textColor: '#111827',
     fontSize: 12,
   });
 
-  // Refs for DOM elements and pan scrolling
+  // Refs for DOM elements, zoom scroll anchoring, and pan scrolling
   const viewportRef = useRef<HTMLDivElement>(null);
+  const zoomAnchorRef = useRef<{ ratioX: number; ratioY: number } | null>(null);
   const openPdfInputRef = useRef<HTMLInputElement>(null);
   const mergePdfInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -159,6 +202,26 @@ export default function App() {
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3400);
+  }, []);
+
+  // Apply theme, accent color, and density immediately whenever settings change
+  useEffect(() => {
+    applyStudioAppearance(settings);
+    saveStudioSettings(settings);
+  }, [settings]);
+
+  const handleUpdateSettings = useCallback((patch: Partial<StudioSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleResetSettings = useCallback(() => {
+    setSettings({ ...DEFAULT_STUDIO_SETTINGS });
+    pushToast('Restored default studio settings', 'info');
+  }, [pushToast]);
+
+  const handleChangeOpenRouterModel = useCallback((nextModel: string) => {
+    setOpenrouterModel(nextModel);
+    saveOpenRouterModel(nextModel);
   }, []);
 
   const refreshRecentSummaries = useCallback(async () => {
@@ -176,6 +239,13 @@ export default function App() {
         if (!res.ok) return;
         const data = (await res.json()) as AssistantStatusResponse;
         setAssistantStatus(data);
+
+        // If a stored local token is no longer recognized by the server, clear it cleanly
+        if (token && !data.openrouterConnected) {
+          saveOpenRouterToken(null);
+          setOpenrouterSessionToken(null);
+        }
+
         if (data.recommendedModels?.length > 0) {
           setOpenrouterModel((curr) =>
             curr && curr.includes('/') ? curr : data.recommendedModels[0].id
@@ -188,12 +258,12 @@ export default function App() {
     [openrouterSessionToken]
   );
 
-  // Fetch initial assistant & OpenRouter connection status
+  // Fetch initial assistant & saved OpenRouter connection status
   useEffect(() => {
     fetchAssistantStatus();
   }, [fetchAssistantStatus]);
 
-  // Listen for OpenRouter OAuth PKCE popup postMessage callback
+  // Listen for OpenRouter OAuth PKCE popup postMessage callback & persist connection
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const origin = event.origin || '';
@@ -212,11 +282,11 @@ export default function App() {
       if (!data || typeof data !== 'object') return;
 
       if (data.type === 'OPENROUTER_OAUTH_SUCCESS' && data.sessionToken) {
+        saveOpenRouterToken(data.sessionToken);
         setOpenrouterSessionToken(data.sessionToken);
-        setAssistantProvider('openrouter');
         setAssistantError(null);
         fetchAssistantStatus(data.sessionToken);
-        pushToast('Connected OpenRouter account', 'success');
+        pushToast('Connected & saved OpenRouter account', 'success');
       } else if (data.type === 'OPENROUTER_OAUTH_ERROR') {
         setAssistantError(data.error || 'OpenRouter authorization failed.');
         pushToast('OpenRouter connection was not completed', 'warning');
@@ -252,10 +322,10 @@ export default function App() {
     } catch {
       // Clear local state regardless
     }
+    saveOpenRouterToken(null);
     setOpenrouterSessionToken(null);
-    setAssistantProvider('builtin');
     await fetchAssistantStatus(null);
-    pushToast('Disconnected OpenRouter session', 'info');
+    pushToast('Disconnected saved OpenRouter session', 'info');
   };
 
   /**
@@ -303,9 +373,22 @@ export default function App() {
   );
 
   const activateDocument = useCallback((nextDoc: StudioDocument) => {
+    docRef.current = nextDoc;
     setDoc(nextDoc);
-    setPastPages([]);
-    setFuturePages([]);
+    const initialHistory = {
+      entries: [
+        {
+          id: createId('hist'),
+          label: 'Opened document',
+          detail: `${nextDoc.pages.length} ${nextDoc.pages.length === 1 ? 'page' : 'pages'}`,
+          timestamp: Date.now(),
+          pages: clonePages(nextDoc.pages),
+        },
+      ],
+      index: 0,
+    };
+    historyStateRef.current = initialHistory;
+    setHistoryState(initialHistory);
     setSelection(null);
     setEditingBlockId(null);
     setActivePageId(nextDoc.pages[0]?.id || null);
@@ -430,16 +513,27 @@ export default function App() {
     pushToast('Removed uploaded font', 'info');
   };
 
+  const handleDeleteCustomFontFamily = async (fontIds: string[], familyName: string) => {
+    for (const id of fontIds) {
+      await deleteCustomFontFromDb(id);
+    }
+    unregisterCustomFontFamilyFromBrowser(familyName, fontIds);
+    setCustomFonts(await listCustomFonts());
+    pushToast(`Removed saved font "${familyName}"`, 'info');
+  };
+
   const handleInstallHybridFont = async (params: {
     familyName: string;
     targetPdfFamily: string;
     fileName: string;
     bytes: Uint8Array;
+    hybridMetadata?: HybridFontMetadata;
     faces?: Array<{
       fileName: string;
       bytes: Uint8Array;
       fontWeight: number;
       fontStyle: 'normal' | 'italic';
+      hybridMetadata?: HybridFontMetadata;
     }>;
   }) => {
     const existing = await listCustomFonts();
@@ -447,7 +541,7 @@ export default function App() {
     const removedIds: string[] = [];
     for (const prev of existing) {
       if (
-        prev.fileName.endsWith('-Hybrid.otf') &&
+        (prev.fileName.endsWith('-Hybrid.otf') || prev.hybridMetadata?.isHybrid) &&
         (prev.familyName.toLowerCase() === targetLower ||
           prev.boundPdfFamilies.some((bf) => bf.toLowerCase() === targetLower))
       ) {
@@ -467,6 +561,7 @@ export default function App() {
               bytes: params.bytes,
               fontWeight: 400,
               fontStyle: 'normal' as const,
+              hybridMetadata: params.hybridMetadata,
             },
           ];
 
@@ -483,6 +578,7 @@ export default function App() {
         createdAt: now + i,
         fontWeight: f.fontWeight,
         fontStyle: f.fontStyle,
+        hybridMetadata: f.hybridMetadata || params.hybridMetadata,
       };
       await registerCustomFontInBrowser(asset);
       await saveCustomFontToDb(asset);
@@ -491,8 +587,13 @@ export default function App() {
     const updatedFonts = await listCustomFonts();
     setCustomFonts(updatedFonts);
     const weightSummary =
-      facesToInstall.length > 1 ? `${facesToInstall.length} styles (Regular, Bold, Italic)` : params.fileName;
-    pushToast(`Installed hybrid font family for ${params.targetPdfFamily} (${weightSummary})`, 'success');
+      facesToInstall.length > 1
+        ? `${facesToInstall.length} styles (Regular, Bold, Italic)`
+        : params.fileName;
+    pushToast(
+      `Saved hybrid font family "${params.familyName}" (${weightSummary})`,
+      'success'
+    );
   };
 
   const handleLoadCustomFontDemoPdf = async () => {
@@ -508,7 +609,7 @@ export default function App() {
     }
   };
 
-  // Debounced IndexedDB Auto-Save whenever document changes
+  // Debounced IndexedDB Auto-Save whenever document changes (respects settings.autoSaveMs)
   useEffect(() => {
     if (!doc) return;
     setSaveStatus('saving');
@@ -519,50 +620,100 @@ export default function App() {
       await saveDocumentToDb(doc);
       await refreshRecentSummaries();
       setSaveStatus('saved');
-    }, 600);
+    }, Math.max(300, settings.autoSaveMs || 600));
 
     return () => {
       if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
     };
-  }, [doc, refreshRecentSummaries]);
+  }, [doc, refreshRecentSummaries, settings.autoSaveMs]);
 
-  // Helper to mutate doc.pages with optional Undo history recording
+  // Helper to mutate doc.pages with named Undo/Redo history timeline recording
   const mutatePages = useCallback(
-    (updater: (pages: PageDescriptor[]) => PageDescriptor[], recordHistory = true) => {
-      setDoc((prev) => {
-        if (!prev) return prev;
-        if (recordHistory) {
-          setPastPages((hist) => [...hist.slice(-(MAX_HISTORY - 1)), clonePages(prev.pages)]);
-          setFuturePages([]);
-        }
-        const nextPages = updater(prev.pages);
-        return {
-          ...prev,
-          updatedAt: Date.now(),
-          pages: nextPages,
+    (
+      updater: (pages: PageDescriptor[]) => PageDescriptor[],
+      recordHistory = true,
+      actionLabel = 'Edited document',
+      actionDetail?: string
+    ) => {
+      const currentDoc = docRef.current;
+      if (!currentDoc) return;
+      const nextPages = updater(currentDoc.pages);
+      const nextDoc: StudioDocument = {
+        ...currentDoc,
+        updatedAt: Date.now(),
+        pages: nextPages,
+      };
+      docRef.current = nextDoc;
+      setDoc(nextDoc);
+
+      if (recordHistory) {
+        const maxSteps = Math.max(10, settingsRef.current.maxHistorySteps || 50);
+        const snapshot = clonePages(nextPages);
+        const prevHist = historyStateRef.current;
+        const base =
+          prevHist.entries.length === 0
+            ? [
+                {
+                  id: createId('hist'),
+                  label: 'Initial state',
+                  timestamp: Date.now(),
+                  pages: clonePages(currentDoc.pages),
+                },
+              ]
+            : prevHist.entries.slice(0, prevHist.index + 1);
+        const combined: HistoryEntry[] = [
+          ...base,
+          {
+            id: createId('hist'),
+            label: actionLabel,
+            detail: actionDetail,
+            timestamp: Date.now(),
+            pages: snapshot,
+          },
+        ];
+        const trimmed =
+          combined.length > maxSteps ? combined.slice(combined.length - maxSteps) : combined;
+        const nextHist = {
+          entries: trimmed,
+          index: trimmed.length - 1,
         };
-      });
+        historyStateRef.current = nextHist;
+        setHistoryState(nextHist);
+      }
     },
     []
   );
 
-  const handleUndo = useCallback(() => {
-    if (!doc || pastPages.length === 0) return;
-    const previous = pastPages[pastPages.length - 1];
-    setPastPages((p) => p.slice(0, -1));
-    setFuturePages((f) => [clonePages(doc.pages), ...f.slice(0, MAX_HISTORY - 1)]);
-    setDoc((prev) => (prev ? { ...prev, pages: previous, updatedAt: Date.now() } : prev));
+  const handleJumpToHistory = useCallback((targetIndex: number) => {
+    const { entries, index } = historyStateRef.current;
+    if (targetIndex < 0 || targetIndex >= entries.length || targetIndex === index) return;
+    const targetEntry = entries[targetIndex];
+    const restoredPages = clonePages(targetEntry.pages);
+    const currentDoc = docRef.current;
+    if (currentDoc) {
+      const nextDoc: StudioDocument = {
+        ...currentDoc,
+        pages: restoredPages,
+        updatedAt: Date.now(),
+      };
+      docRef.current = nextDoc;
+      setDoc(nextDoc);
+    }
+    const nextHist = { entries, index: targetIndex };
+    historyStateRef.current = nextHist;
+    setHistoryState(nextHist);
     setEditingBlockId(null);
-  }, [doc, pastPages]);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    const { index } = historyStateRef.current;
+    if (index > 0) handleJumpToHistory(index - 1);
+  }, [handleJumpToHistory]);
 
   const handleRedo = useCallback(() => {
-    if (!doc || futurePages.length === 0) return;
-    const next = futurePages[0];
-    setFuturePages((f) => f.slice(1));
-    setPastPages((p) => [...p.slice(-(MAX_HISTORY - 1)), clonePages(doc.pages)]);
-    setDoc((prev) => (prev ? { ...prev, pages: next, updatedAt: Date.now() } : prev));
-    setEditingBlockId(null);
-  }, [doc, futurePages]);
+    const { entries, index } = historyStateRef.current;
+    if (index < entries.length - 1) handleJumpToHistory(index + 1);
+  }, [handleJumpToHistory]);
 
   // --- TEXT BLOCK HANDLERS ---
   const handleUpdateTextBlock = useCallback(
@@ -572,6 +723,14 @@ export default function App() {
       patch: Partial<TextBlock>,
       recordHistory = true
     ) => {
+      const label =
+        patch.text !== undefined
+          ? 'Edited text'
+          : patch.style !== undefined
+          ? 'Styled text'
+          : patch.x !== undefined || patch.y !== undefined
+          ? 'Moved text'
+          : 'Updated text';
       mutatePages(
         (pages) =>
           pages.map((p) =>
@@ -584,7 +743,8 @@ export default function App() {
                   ),
                 }
           ),
-        recordHistory
+        recordHistory,
+        label
       );
     },
     [mutatePages]
@@ -597,7 +757,8 @@ export default function App() {
           pages.map((p) =>
             p.id !== pageId ? p : { ...p, textBlocks: [...p.textBlocks, block] }
           ),
-        true
+        true,
+        'Added text box'
       );
     },
     [mutatePages]
@@ -624,7 +785,8 @@ export default function App() {
               textBlocks: p.textBlocks.filter((b) => b.id !== blockId),
             };
           }),
-        true
+        true,
+        'Deleted text'
       );
       setSelection(null);
       setEditingBlockId(null);
@@ -657,7 +819,8 @@ export default function App() {
                   ),
                 }
           ),
-        true
+        true,
+        'Reverted text block'
       );
       setEditingBlockId(null);
       pushToast('Reverted block to original PDF text', 'info');
@@ -717,7 +880,10 @@ export default function App() {
           });
           return { ...p, textBlocks: nextBlocks };
         });
-        return changed ? { ...prev, pages: nextPages } : prev;
+        if (!changed) return prev;
+        const nextDoc = { ...prev, pages: nextPages };
+        docRef.current = nextDoc;
+        return nextDoc;
       });
     },
     []
@@ -726,12 +892,35 @@ export default function App() {
   // --- OVERLAY HANDLERS ---
   const handleAddOverlay = useCallback(
     (pageId: string, overlay: OverlayItem) => {
+      const label =
+        overlay.type === 'ink'
+          ? overlay.brushType === 'marker'
+            ? 'Drew marker stroke'
+            : overlay.brushType === 'pencil'
+            ? 'Drew pencil stroke'
+            : 'Drew pen stroke'
+          : overlay.type === 'shape'
+          ? `Added ${
+              overlay.shapeKind === 'roundedRect'
+                ? 'rounded box'
+                : overlay.shapeKind === 'rect'
+                ? 'rectangle'
+                : overlay.shapeKind
+            }`
+          : overlay.type === 'note'
+          ? 'Added sticky note'
+          : overlay.type === 'signature'
+          ? 'Placed signature'
+          : overlay.type === 'image'
+          ? 'Placed image'
+          : `Added ${overlay.type}`;
       mutatePages(
         (pages) =>
           pages.map((p) =>
             p.id !== pageId ? p : { ...p, overlays: [...p.overlays, overlay] }
           ),
-        true
+        true,
+        label
       );
     },
     [mutatePages]
@@ -756,7 +945,8 @@ export default function App() {
                   ),
                 }
           ),
-        recordHistory
+        recordHistory,
+        'Updated annotation'
       );
     },
     [mutatePages]
@@ -771,9 +961,33 @@ export default function App() {
               ? p
               : { ...p, overlays: p.overlays.filter((o) => o.id !== overlayId) }
           ),
-        true
+        true,
+        'Deleted item'
       );
       setSelection(null);
+    },
+    [mutatePages]
+  );
+
+  const handleEraseOverlays = useCallback(
+    (pageId: string, overlayIds: string[]) => {
+      if (overlayIds.length === 0) return;
+      const removeSet = new Set(overlayIds);
+      mutatePages(
+        (pages) =>
+          pages.map((p) =>
+            p.id !== pageId
+              ? p
+              : { ...p, overlays: p.overlays.filter((o) => !removeSet.has(o.id)) }
+          ),
+        true,
+        `Erased ${overlayIds.length} ${overlayIds.length === 1 ? 'item' : 'items'}`
+      );
+      setSelection((prev) =>
+        prev && prev.pageId === pageId && prev.kind === 'overlay' && removeSet.has(prev.itemId)
+          ? null
+          : prev
+      );
     },
     [mutatePages]
   );
@@ -800,7 +1014,8 @@ export default function App() {
               };
             }),
           })),
-        true
+        true,
+        `Swapped font to ${similarGoogleFamily}`
       );
       pushToast(`Applied similar font ${similarGoogleFamily} for ${targetPdfFamily}`, 'success');
     },
@@ -831,6 +1046,11 @@ export default function App() {
   }) => {
     if (!doc || assistantBusy) return;
     setAssistantError(null);
+
+    if (!assistantStatus?.openrouterConnected) {
+      setAssistantError('Connect OpenRouter via OAuth first to run AI actions.');
+      return;
+    }
 
     const blocksToSend: Array<{ id: string; pageId: string; pageNumber: number; text: string }> = [];
 
@@ -899,8 +1119,8 @@ export default function App() {
         body: JSON.stringify({
           action: params.action,
           prompt: params.prompt,
-          provider: assistantProvider,
-          model: assistantProvider === 'openrouter' ? openrouterModel : undefined,
+          provider: 'openrouter',
+          model: openrouterModel,
           scope: params.scope,
           documentTitle: doc.title,
           blocks: blocksToSend,
@@ -938,10 +1158,7 @@ export default function App() {
         role: 'assistant',
         action: params.action,
         content: data.reply || 'Done.',
-        providerLabel:
-          data.providerUsed === 'openrouter'
-            ? `OpenRouter · ${data.modelUsed}`
-            : 'Built-in Assistant',
+        providerLabel: `OpenRouter · ${data.modelUsed || openrouterModel}`,
         edits,
         createdAt: Date.now(),
       };
@@ -1010,7 +1227,8 @@ export default function App() {
             return { ...b, text: proposed, isModified: true };
           }),
         })),
-      true
+      true,
+      `Applied ${pending.length} AI edits`
     );
 
     setAssistantMessages((prev) =>
@@ -1049,12 +1267,16 @@ export default function App() {
   // --- PAGE ORGANIZER HANDLERS ---
   const handleReorderPages = useCallback(
     (fromIdx: number, toIdx: number) => {
-      mutatePages((pages) => {
-        const next = [...pages];
-        const [moved] = next.splice(fromIdx, 1);
-        next.splice(toIdx, 0, moved);
-        return next;
-      }, true);
+      mutatePages(
+        (pages) => {
+          const next = [...pages];
+          const [moved] = next.splice(fromIdx, 1);
+          next.splice(toIdx, 0, moved);
+          return next;
+        },
+        true,
+        'Reordered pages'
+      );
     },
     [mutatePages]
   );
@@ -1095,7 +1317,11 @@ export default function App() {
           };
         })
       );
-      mutatePages(() => updated, true);
+      mutatePages(
+        () => updated,
+        true,
+        `Rotated ${pageIds.length} ${pageIds.length === 1 ? 'page' : 'pages'}`
+      );
       pushToast(`Rotated ${pageIds.length} ${pageIds.length === 1 ? 'page' : 'pages'}`, 'info');
     },
     [doc, mutatePages, pushToast]
@@ -1103,18 +1329,22 @@ export default function App() {
 
   const handleDuplicatePage = useCallback(
     (pageId: string) => {
-      mutatePages((pages) => {
-        const idx = pages.findIndex((p) => p.id === pageId);
-        if (idx === -1) return pages;
-        const orig = pages[idx];
-        const clone: PageDescriptor = {
-          ...clonePages([orig])[0],
-          id: createId('pg'),
-        };
-        const next = [...pages];
-        next.splice(idx + 1, 0, clone);
-        return next;
-      }, true);
+      mutatePages(
+        (pages) => {
+          const idx = pages.findIndex((p) => p.id === pageId);
+          if (idx === -1) return pages;
+          const orig = pages[idx];
+          const clone: PageDescriptor = {
+            ...clonePages([orig])[0],
+            id: createId('pg'),
+          };
+          const next = [...pages];
+          next.splice(idx + 1, 0, clone);
+          return next;
+        },
+        true,
+        'Duplicated page'
+      );
       pushToast('Duplicated page', 'info');
     },
     [mutatePages, pushToast]
@@ -1127,7 +1357,11 @@ export default function App() {
         return;
       }
       const removeSet = new Set(pageIds);
-      mutatePages((pages) => pages.filter((p) => !removeSet.has(p.id)), true);
+      mutatePages(
+        (pages) => pages.filter((p) => !removeSet.has(p.id)),
+        true,
+        `Removed ${pageIds.length} ${pageIds.length === 1 ? 'page' : 'pages'}`
+      );
       setSelection(null);
       setEditingBlockId(null);
       pushToast(`Removed ${pageIds.length} ${pageIds.length === 1 ? 'page' : 'pages'}`, 'info');
@@ -1148,12 +1382,16 @@ export default function App() {
         textExtracted: true,
         overlays: [],
       };
-      mutatePages((pages) => {
-        const next = [...pages];
-        const insertAt = afterIndex !== undefined ? afterIndex + 1 : next.length;
-        next.splice(insertAt, 0, blank);
-        return next;
-      }, true);
+      mutatePages(
+        (pages) => {
+          const next = [...pages];
+          const insertAt = afterIndex !== undefined ? afterIndex + 1 : next.length;
+          next.splice(insertAt, 0, blank);
+          return next;
+        },
+        true,
+        'Inserted blank page'
+      );
       setActivePageId(blank.id);
       pushToast('Inserted blank Letter page', 'success');
     },
@@ -1187,7 +1425,8 @@ export default function App() {
 
   const handleMergePdfFile = useCallback(
     async (file: File) => {
-      if (!doc) return;
+      const currentDoc = docRef.current;
+      if (!currentDoc) return;
       try {
         const buf = await file.arrayBuffer();
         const bytes = new Uint8Array(buf);
@@ -1215,27 +1454,44 @@ export default function App() {
           });
         }
 
-        setPastPages((hist) => [...hist.slice(-(MAX_HISTORY - 1)), clonePages(doc.pages)]);
-        setFuturePages([]);
-        setDoc((prev) =>
-          prev
-            ? {
-                ...prev,
-                updatedAt: Date.now(),
-                sources: {
-                  ...prev.sources,
-                  [sourceId]: { id: sourceId, name: file.name, bytes },
-                },
-                pages: [...prev.pages, ...appended],
-              }
-            : prev
-        );
+        const nextPages = [...currentDoc.pages, ...appended];
+        const nextDoc: StudioDocument = {
+          ...currentDoc,
+          updatedAt: Date.now(),
+          sources: {
+            ...currentDoc.sources,
+            [sourceId]: { id: sourceId, name: file.name, bytes },
+          },
+          pages: nextPages,
+        };
+        docRef.current = nextDoc;
+        setDoc(nextDoc);
+
+        const maxSteps = Math.max(10, settingsRef.current.maxHistorySteps || 50);
+        const prevHist = historyStateRef.current;
+        const base = prevHist.entries.slice(0, prevHist.index + 1);
+        const combined: HistoryEntry[] = [
+          ...base,
+          {
+            id: createId('hist'),
+            label: `Merged ${appended.length} pages`,
+            detail: file.name,
+            timestamp: Date.now(),
+            pages: clonePages(nextPages),
+          },
+        ];
+        const trimmed =
+          combined.length > maxSteps ? combined.slice(combined.length - maxSteps) : combined;
+        const nextHist = { entries: trimmed, index: trimmed.length - 1 };
+        historyStateRef.current = nextHist;
+        setHistoryState(nextHist);
+
         pushToast(`Merged ${appended.length} pages from ${file.name}`, 'success');
       } catch {
         pushToast('Could not merge selected PDF file', 'error');
       }
     },
-    [doc, pushToast]
+    [pushToast]
   );
 
   const handleImageFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1381,10 +1637,80 @@ export default function App() {
     return map;
   }, [doc]);
 
-  // Eyedropper pick handler
+  // Eyedropper toggle & target-aware pick handler
+  const handleToggleEyedropper = useCallback(
+    (target: EyedropperTarget = 'text') => {
+      setEyedropperActive((prev) => {
+        if (prev && eyedropperTarget === target) return false;
+        setEyedropperTarget(target);
+        return true;
+      });
+    },
+    [eyedropperTarget]
+  );
+
   const handleEyedropperPick = (hex: string) => {
     setEyedropperActive(false);
-    if (selection?.kind === 'textBlock' && doc) {
+
+    if (eyedropperTarget === 'shapeStroke') {
+      if (selection?.kind === 'overlay' && doc) {
+        const page = doc.pages.find((p) => p.id === selection.pageId);
+        const ov = page?.overlays.find((o) => o.id === selection.itemId);
+        if (page && ov && ov.type === 'shape') {
+          handleUpdateOverlay(page.id, ov.id, { strokeColor: hex }, true);
+        }
+      }
+      setToolDefaults((prev) => ({ ...prev, shapeStrokeColor: hex }));
+    } else if (eyedropperTarget === 'shapeFill') {
+      if (selection?.kind === 'overlay' && doc) {
+        const page = doc.pages.find((p) => p.id === selection.pageId);
+        const ov = page?.overlays.find((o) => o.id === selection.itemId);
+        if (page && ov && ov.type === 'shape') {
+          handleUpdateOverlay(page.id, ov.id, { fillColor: hex }, true);
+        }
+      }
+      setToolDefaults((prev) => ({ ...prev, shapeFillColor: hex }));
+    } else if (eyedropperTarget === 'ink') {
+      if (selection?.kind === 'overlay' && doc) {
+        const page = doc.pages.find((p) => p.id === selection.pageId);
+        const ov = page?.overlays.find((o) => o.id === selection.itemId);
+        if (page && ov && ov.type === 'ink') {
+          handleUpdateOverlay(page.id, ov.id, { strokeColor: hex }, true);
+        }
+      }
+      setToolDefaults((prev) => ({ ...prev, inkColor: hex }));
+    } else if (eyedropperTarget === 'marker') {
+      if (selection?.kind === 'overlay' && doc) {
+        const page = doc.pages.find((p) => p.id === selection.pageId);
+        const ov = page?.overlays.find((o) => o.id === selection.itemId);
+        if (page && ov && ov.type === 'ink') {
+          handleUpdateOverlay(page.id, ov.id, { strokeColor: hex }, true);
+        }
+      }
+      setToolDefaults((prev) => ({ ...prev, markerColor: hex }));
+    } else if (eyedropperTarget === 'pencil') {
+      if (selection?.kind === 'overlay' && doc) {
+        const page = doc.pages.find((p) => p.id === selection.pageId);
+        const ov = page?.overlays.find((o) => o.id === selection.itemId);
+        if (page && ov && ov.type === 'ink') {
+          handleUpdateOverlay(page.id, ov.id, { strokeColor: hex }, true);
+        }
+      }
+      setToolDefaults((prev) => ({ ...prev, pencilColor: hex }));
+    } else if (eyedropperTarget === 'markup') {
+      if (selection?.kind === 'overlay' && doc) {
+        const page = doc.pages.find((p) => p.id === selection.pageId);
+        const ov = page?.overlays.find((o) => o.id === selection.itemId);
+        if (
+          page &&
+          ov &&
+          (ov.type === 'highlight' || ov.type === 'underline' || ov.type === 'strikethrough')
+        ) {
+          handleUpdateOverlay(page.id, ov.id, { color: hex }, true);
+        }
+      }
+      setToolDefaults((prev) => ({ ...prev, markupColor: hex }));
+    } else if (selection?.kind === 'textBlock' && doc) {
       const page = doc.pages.find((p) => p.id === selection.pageId);
       const block = page?.textBlocks.find((b) => b.id === selection.itemId);
       if (page && block) {
@@ -1396,12 +1722,68 @@ export default function App() {
         );
       }
     } else {
-      setToolDefaults((prev) => ({ ...prev, textColor: hex, inkColor: hex, shapeStrokeColor: hex }));
+      setToolDefaults((prev) => ({ ...prev, textColor: hex }));
     }
+
     pushToast(`Sampled color ${hex}`, 'info');
   };
 
-  // Global keyboard shortcuts
+  // Smooth zoom with viewport-center scroll anchoring so pages never jump or clip
+  const handleZoomChange = useCallback((nextZoom: number) => {
+    const clamped = Math.max(0.4, Math.min(2.5, Math.round(nextZoom * 100) / 100));
+    if (clamped === zoomRef.current) return;
+    const vp = viewportRef.current;
+    if (vp && vp.scrollWidth > 0 && vp.scrollHeight > 0) {
+      zoomAnchorRef.current = {
+        ratioX: (vp.scrollLeft + vp.clientWidth / 2) / vp.scrollWidth,
+        ratioY: (vp.scrollTop + vp.clientHeight / 2) / vp.scrollHeight,
+      };
+    }
+    setZoom(clamped);
+  }, []);
+
+  useLayoutEffect(() => {
+    const anchor = zoomAnchorRef.current;
+    const vp = viewportRef.current;
+    if (!anchor || !vp) return;
+    zoomAnchorRef.current = null;
+    vp.scrollLeft = Math.max(0, anchor.ratioX * vp.scrollWidth - vp.clientWidth / 2);
+    vp.scrollTop = Math.max(0, anchor.ratioY * vp.scrollHeight - vp.clientHeight / 2);
+  }, [zoom]);
+
+  const handleFitWidth = useCallback(() => {
+    const vp = viewportRef.current;
+    const pg = docRef.current?.pages.find((p) => p.id === activePageId) || docRef.current?.pages[0];
+    if (!vp || !pg) return;
+    const avail = Math.max(320, vp.clientWidth - 96);
+    const ideal = Math.max(0.5, Math.min(2.2, Math.round((avail / pg.width) * 100) / 100));
+    handleZoomChange(ideal);
+  }, [activePageId, handleZoomChange]);
+
+  // Apply Fit Width on initial load if user selected 'fit' as Default Zoom in Settings
+  useEffect(() => {
+    if (!doc || bootLoading || appliedInitialFitRef.current) return;
+    appliedInitialFitRef.current = true;
+    if (settings.defaultZoom === 'fit') {
+      window.requestAnimationFrame(() => handleFitWidth());
+    }
+  }, [doc, bootLoading, settings.defaultZoom, handleFitWidth]);
+
+  // Ctrl/Cmd + Wheel zoom on document viewport
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.1 : -0.1;
+      handleZoomChange(zoomRef.current + delta);
+    };
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, [handleZoomChange, mode, bootLoading]);
+
+  // Global keyboard shortcuts (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, Ctrl+F, Ctrl+/-/0, Delete, Arrows)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -1415,6 +1797,24 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setFindOpen(true);
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && (e.key === '=' || e.key === '+')) {
+        e.preventDefault();
+        handleZoomChange(zoomRef.current + (settingsRef.current.zoomStep || 0.15));
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key === '-') {
+        e.preventDefault();
+        handleZoomChange(zoomRef.current - (settingsRef.current.zoomStep || 0.15));
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key === '0' && !inInput) {
+        e.preventDefault();
+        handleZoomChange(1.15);
         return;
       }
 
@@ -1495,20 +1895,12 @@ export default function App() {
     selection,
     handleUndo,
     handleRedo,
+    handleZoomChange,
     handleDeleteTextBlock,
     handleDeleteOverlay,
     handleUpdateTextBlock,
     handleUpdateOverlay,
   ]);
-
-  const handleFitWidth = () => {
-    const vp = viewportRef.current;
-    const pg = doc?.pages.find((p) => p.id === activePageId) || doc?.pages[0];
-    if (!vp || !pg) return;
-    const avail = Math.max(320, vp.clientWidth - 96);
-    const ideal = Math.max(0.5, Math.min(2.2, Math.round((avail / pg.width) * 100) / 100));
-    setZoom(ideal);
-  };
 
   const handleModeSwitch = (nextMode: StudioMode) => {
     setMode(nextMode);
@@ -1518,6 +1910,10 @@ export default function App() {
     else if (nextMode === 'annotate') setActiveTool('highlight');
     else if (nextMode === 'insert') setActiveTool('select');
   };
+
+  const canUndo = historyState.index > 0;
+  const canRedo =
+    historyState.entries.length > 0 && historyState.index < historyState.entries.length - 1;
 
   return (
     <div
@@ -1536,7 +1932,7 @@ export default function App() {
         const file = e.dataTransfer.files?.[0];
         if (file) handleOpenPdfFile(file);
       }}
-      className="h-screen w-screen flex flex-col overflow-hidden bg-[#EEF0F4] text-[#111827]"
+      className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--color-canvas)] text-[var(--color-ink)]"
     >
       {/* Hidden native file inputs */}
       <input
@@ -1577,15 +1973,15 @@ export default function App() {
       />
 
       {/* TOP BAR CONTRACT: Clean single-row, 3-zone header */}
-      <header className="h-[52px] bg-white border-b border-[#E2E5EC] px-5 flex items-center justify-between gap-8 shrink-0 z-30">
+      <header className="h-[52px] bg-[var(--color-surface)] border-b border-[var(--color-border-hairline)] px-5 flex items-center justify-between gap-6 shrink-0 z-30">
         {/* Zone 1: Brand wordmark + editable document name */}
         <div className="flex items-center gap-3 min-w-0">
-          <span className="font-display text-[17px] font-bold tracking-tight text-[#111827] whitespace-nowrap shrink-0">
+          <span className="font-display text-[17px] font-bold tracking-tight text-[var(--color-ink)] whitespace-nowrap shrink-0">
             Folio
           </span>
           {doc && (
             <>
-              <span className="text-[#CBD5E1] select-none" aria-hidden="true">
+              <span className="text-[var(--color-border-hairline)] select-none" aria-hidden="true">
                 /
               </span>
               <input
@@ -1597,9 +1993,9 @@ export default function App() {
                   )
                 }
                 aria-label="Document filename"
-                className="text-sm font-medium text-[#374151] hover:text-[#111827] bg-transparent hover:bg-[#F8F9FB] focus:bg-white border border-transparent focus:border-[#1D4ED8] rounded px-1.5 py-0.5 truncate max-w-[220px] focus:outline-none transition-colors"
+                className="text-sm font-medium text-[var(--color-ink-secondary)] hover:text-[var(--color-ink)] bg-transparent hover:bg-[var(--color-surface-subtle)] focus:bg-[var(--color-surface)] border border-transparent focus:border-[var(--color-accent)] rounded px-1.5 py-0.5 truncate max-w-[200px] focus:outline-none transition-colors"
               />
-              <span className="hidden sm:inline text-[11px] text-[#6B7280] whitespace-nowrap shrink-0">
+              <span className="hidden xl:inline text-[11px] text-[var(--color-ink-muted)] whitespace-nowrap shrink-0">
                 {saveStatus === 'saving' ? 'Saving...' : 'Saved'}
               </span>
             </>
@@ -1607,20 +2003,21 @@ export default function App() {
         </div>
 
         {/* Zone 2: Clean single-line Studio Mode Tabs */}
-        <nav className="flex items-center gap-6 h-full" aria-label="Editor workspace modes">
+        <nav className="flex items-center gap-5 h-full" aria-label="Editor workspace modes">
           {(
             [
               { id: 'edit', label: 'Edit' },
               { id: 'annotate', label: 'Annotate' },
               { id: 'insert', label: 'Sign & Insert' },
-              { id: 'organize', label: 'Organize Pages' },
+              { id: 'organize', label: 'Organize' },
               {
                 id: 'fonts',
                 label:
                   fontAudit.filter((f) => f.status === 'missing').length > 0
-                    ? `Missing Fonts (${fontAudit.filter((f) => f.status === 'missing').length})`
-                    : 'Missing Fonts',
+                    ? `Fonts (${fontAudit.filter((f) => f.status === 'missing').length})`
+                    : 'Fonts',
               },
+              { id: 'settings', label: 'Settings' },
             ] as Array<{ id: StudioMode; label: string }>
           ).map((item) => {
             const active = mode === item.id;
@@ -1631,8 +2028,8 @@ export default function App() {
                 onClick={() => handleModeSwitch(item.id)}
                 className={`h-full text-[13px] font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 flex items-center ${
                   active
-                    ? 'border-[#1D4ED8] text-[#111827]'
-                    : 'border-transparent text-[#6B7280] hover:text-[#111827]'
+                    ? 'border-[var(--color-accent)] text-[var(--color-ink)]'
+                    : 'border-transparent text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
                 }`}
               >
                 {item.label}
@@ -1647,7 +2044,7 @@ export default function App() {
             type="button"
             disabled={!doc || exporting}
             onClick={() => handleExportPdf()}
-            className="h-9 px-4 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 rounded-md flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
+            className="h-9 px-4 text-xs font-medium text-white bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] disabled:opacity-50 rounded-md flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors"
           >
             {exporting ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1665,8 +2062,12 @@ export default function App() {
           mode={mode}
           activeTool={activeTool}
           zoom={zoom}
-          canUndo={pastPages.length > 0}
-          canRedo={futurePages.length > 0}
+          zoomStep={settings.zoomStep}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          historyOpen={settings.showHistoryPanel}
+          historyPosition={Math.max(1, historyState.index + 1)}
+          historyTotal={Math.max(1, historyState.entries.length)}
           leftRailOpen={leftRailOpen}
           rightInspectorOpen={rightInspectorOpen}
           activePageIndex={activePageIndex}
@@ -1678,7 +2079,10 @@ export default function App() {
           }}
           onUndo={handleUndo}
           onRedo={handleRedo}
-          onZoomChange={setZoom}
+          onToggleHistory={() =>
+            handleUpdateSettings({ showHistoryPanel: !settings.showHistoryPanel })
+          }
+          onZoomChange={handleZoomChange}
           onFitWidth={handleFitWidth}
           onToggleLeftRail={() => setLeftRailOpen((v) => !v)}
           onToggleRightInspector={() => setRightInspectorOpen((v) => !v)}
@@ -1692,9 +2096,11 @@ export default function App() {
       {/* MAIN STUDIO WORKSPACE */}
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
         {bootLoading || !doc ? (
-          <div className="flex-1 flex flex-col items-center justify-center gap-3 bg-[#EEF0F4]">
-            <Loader2 className="w-6 h-6 text-[#1D4ED8] animate-spin" />
-            <p className="text-sm font-medium text-[#4B5563]">Preparing PDF studio...</p>
+          <div className="flex-1 flex flex-col items-center justify-center gap-3 bg-[var(--color-canvas)]">
+            <Loader2 className="w-6 h-6 text-[var(--color-accent)] animate-spin" />
+            <p className="text-sm font-medium text-[var(--color-ink-secondary)]">
+              Preparing PDF studio...
+            </p>
           </div>
         ) : mode === 'organize' ? (
           <OrganizePagesView
@@ -1721,9 +2127,28 @@ export default function App() {
             openrouterSessionToken={openrouterSessionToken}
             onConnectOpenRouter={handleConnectOpenRouter}
             onInstallHybridFont={handleInstallHybridFont}
+            onDeleteCustomFontFamily={handleDeleteCustomFontFamily}
             onUploadFontForFamily={triggerUploadFont}
             onLoadCustomFontDemoPdf={handleLoadCustomFontDemoPdf}
             onTriggerOpenPdf={() => openPdfInputRef.current?.click()}
+            onReturnToEditor={() => {
+              setMode('edit');
+              setActiveTool('editText');
+            }}
+          />
+        ) : mode === 'settings' ? (
+          <SettingsWorkspace
+            settings={settings}
+            assistantStatus={assistantStatus}
+            selectedModel={openrouterModel}
+            savedDocsCount={recentDocs.length}
+            savedSignaturesCount={savedSignatures.length}
+            savedFontsCount={customFonts.length}
+            onUpdateSettings={handleUpdateSettings}
+            onResetSettings={handleResetSettings}
+            onChangeModel={handleChangeOpenRouterModel}
+            onConnectOpenRouter={handleConnectOpenRouter}
+            onDisconnectOpenRouter={handleDisconnectOpenRouter}
             onReturnToEditor={() => {
               setMode('edit');
               setActiveTool('editText');
@@ -1774,7 +2199,11 @@ export default function App() {
             )}
 
             {/* CENTER CONTINUOUS DOCUMENT STAGE */}
-            <main className="flex-1 relative flex flex-col min-w-0 overflow-hidden bg-[#EEF0F4]">
+            <main
+              className={`flex-1 relative flex flex-col min-w-0 overflow-hidden bg-[var(--color-canvas)] ${
+                settings.canvasGrid ? 'canvas-dot-grid' : ''
+              }`}
+            >
               {(pendingAsset || eyedropperActive) && (
                 <div className="bg-[#111827] text-white px-4 py-2 text-xs flex items-center justify-between shrink-0 z-20">
                   <span>
@@ -1853,11 +2282,16 @@ export default function App() {
                 onPointerLeave={() => {
                   panStateRef.current = null;
                 }}
-                className={`flex-1 overflow-auto studio-scroll py-8 px-10 ${
-                  activeTool === 'hand' ? 'cursor-grab active:cursor-grabbing' : ''
-                }`}
+                className={`flex-1 overflow-auto studio-scroll ${
+                  settings.density === 'compact' ? 'py-5 px-6' : 'py-8 px-10'
+                } ${activeTool === 'hand' ? 'cursor-grab active:cursor-grabbing' : ''}`}
               >
-                <div className="flex flex-col items-center gap-8 pb-16">
+                {/* min-w-max mx-auto prevents flexbox items-center left-side clipping at high zoom */}
+                <div
+                  className={`min-w-max mx-auto flex flex-col items-center pb-24 ${
+                    settings.density === 'compact' ? 'gap-5' : 'gap-8'
+                  }`}
+                >
                   {doc.pages.map((page, idx) => {
                     const sourceBytes = page.sourceId
                       ? doc.sources[page.sourceId]?.bytes || null
@@ -1866,6 +2300,7 @@ export default function App() {
                     return (
                       <div
                         key={page.id}
+                        className="shrink-0"
                         onPointerDownCapture={() => {
                           if (activePageId !== page.id) setActivePageId(page.id);
                         }}
@@ -1886,6 +2321,10 @@ export default function App() {
                           noteNumbersById={noteNumbersById}
                           customFonts={customFonts}
                           highlightedBlockId={highlightedBlockId}
+                          pageShadows={settings.pageShadows}
+                          showPageCaptions={settings.showPageCaptions}
+                          showTextOutlines={settings.showTextOutlines}
+                          reviewerName={settings.reviewerName}
                           onSelect={setSelection}
                           onStartEditBlock={(pId, bId) => {
                             setActivePageId(pId);
@@ -1900,6 +2339,7 @@ export default function App() {
                           onAddOverlay={handleAddOverlay}
                           onUpdateOverlay={handleUpdateOverlay}
                           onDeleteOverlay={handleDeleteOverlay}
+                          onEraseOverlays={handleEraseOverlays}
                           onSampledColors={handleSampledColors}
                           onEyedropperPick={handleEyedropperPick}
                           onClearPendingAsset={() => setPendingAsset(null)}
@@ -1910,19 +2350,35 @@ export default function App() {
                   })}
                 </div>
               </div>
+
+              {/* LIVE ON-SCREEN HISTORY TIMELINE (coupled with Ctrl+Z / Ctrl+Shift+Z) */}
+              {settings.showHistoryPanel && historyState.entries.length > 0 && (
+                <HistoryPanel
+                  entries={historyState.entries}
+                  currentIndex={historyState.index}
+                  canUndo={canUndo}
+                  canRedo={canRedo}
+                  collapsed={historyCollapsed}
+                  onToggleCollapse={() => setHistoryCollapsed((v) => !v)}
+                  onUndo={handleUndo}
+                  onRedo={handleRedo}
+                  onJumpTo={handleJumpToHistory}
+                  onClose={() => handleUpdateSettings({ showHistoryPanel: false })}
+                />
+              )}
             </main>
 
             {/* RIGHT DOCK: Inspector | Assistant */}
             {rightInspectorOpen && (
-              <aside className="w-[304px] shrink-0 bg-white border-l border-[#E2E5EC] flex flex-col h-full overflow-hidden">
-                <div className="grid grid-cols-2 border-b border-[#E2E5EC] shrink-0">
+              <aside className="w-[304px] shrink-0 bg-[var(--color-surface)] border-l border-[var(--color-border-hairline)] flex flex-col h-full overflow-hidden">
+                <div className="grid grid-cols-2 border-b border-[var(--color-border-hairline)] shrink-0">
                   <button
                     type="button"
                     onClick={() => setRightDockTab('inspector')}
                     className={`h-10 text-xs font-medium flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap ${
                       rightDockTab === 'inspector'
-                        ? 'border-[#1D4ED8] text-[#1D4ED8] bg-[#EFF6FF]/40'
-                        : 'border-transparent text-[#6B7280] hover:text-[#111827]'
+                        ? 'border-[var(--color-accent)] text-[var(--color-accent)] bg-[var(--color-accent-tint)]'
+                        : 'border-transparent text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
                     }`}
                   >
                     <SlidersHorizontal className="w-3.5 h-3.5" />
@@ -1933,8 +2389,8 @@ export default function App() {
                     onClick={() => setRightDockTab('assistant')}
                     className={`h-10 text-xs font-medium flex items-center justify-center gap-1.5 border-b-2 transition-colors whitespace-nowrap ${
                       rightDockTab === 'assistant'
-                        ? 'border-[#1D4ED8] text-[#1D4ED8] bg-[#EFF6FF]/40'
-                        : 'border-transparent text-[#6B7280] hover:text-[#111827]'
+                        ? 'border-[var(--color-accent)] text-[var(--color-accent)] bg-[var(--color-accent-tint)]'
+                        : 'border-transparent text-[var(--color-ink-muted)] hover:text-[var(--color-ink)]'
                     }`}
                   >
                     <Sparkles className="w-3.5 h-3.5" />
@@ -1950,9 +2406,10 @@ export default function App() {
                     activeTool={activeTool}
                     toolDefaults={toolDefaults}
                     eyedropperActive={eyedropperActive}
+                    eyedropperTarget={eyedropperTarget}
                     customFonts={customFonts}
                     fontAudit={fontAudit}
-                    onToggleEyedropper={() => setEyedropperActive((v) => !v)}
+                    onToggleEyedropper={handleToggleEyedropper}
                     onUpdateToolDefaults={(patch) =>
                       setToolDefaults((prev) => ({ ...prev, ...patch }))
                     }
@@ -1967,14 +2424,12 @@ export default function App() {
                     onExportPdf={() => handleExportPdf()}
                     onUploadFontForFamily={triggerUploadFont}
                     onOpenFontsAudit={() => {
-                      setLeftRailOpen(true);
-                      setLeftRailTab('fonts');
+                      setMode('fonts');
                     }}
                   />
                 ) : (
                   <AssistantPanel
                     status={assistantStatus}
-                    provider={assistantProvider}
                     selectedModel={openrouterModel}
                     hasSelectedBlock={selection?.kind === 'textBlock'}
                     activePageNumber={activePageIndex + 1}
@@ -1982,8 +2437,7 @@ export default function App() {
                     messages={assistantMessages}
                     busy={assistantBusy}
                     error={assistantError}
-                    onChangeProvider={setAssistantProvider}
-                    onChangeModel={setOpenrouterModel}
+                    onChangeModel={handleChangeOpenRouterModel}
                     onConnectOpenRouter={handleConnectOpenRouter}
                     onDisconnectOpenRouter={handleDisconnectOpenRouter}
                     onRunRequest={handleRunAssistant}

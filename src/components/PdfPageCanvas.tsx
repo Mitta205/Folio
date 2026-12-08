@@ -27,9 +27,16 @@ export interface ActiveToolDefaults {
   markupColor: string;
   inkColor: string;
   inkWidth: number;
+  markerColor: string;
+  markerWidth: number;
+  markerOpacity: number;
+  pencilColor: string;
+  pencilWidth: number;
+  eraserRadius: number;
   shapeStrokeColor: string;
   shapeFillColor: string;
   shapeStrokeWidth: number;
+  shapeOpacity: number;
   noteColor: string;
   textColor: string;
   fontSize: number;
@@ -58,6 +65,10 @@ interface PdfPageCanvasProps {
   noteNumbersById: Map<string, number>;
   customFonts: CustomFontAsset[];
   highlightedBlockId?: string | null;
+  pageShadows?: boolean;
+  showPageCaptions?: boolean;
+  showTextOutlines?: boolean;
+  reviewerName?: string;
   onSelect: (target: SelectionTarget | null) => void;
   onStartEditBlock: (pageId: string, blockId: string) => void;
   onStopEditBlock: () => void;
@@ -79,6 +90,7 @@ interface PdfPageCanvasProps {
     recordHistory?: boolean
   ) => void;
   onDeleteOverlay: (pageId: string, overlayId: string) => void;
+  onEraseOverlays: (pageId: string, overlayIds: string[]) => void;
   onSampledColors: (pageId: string, colors: Map<string, { bg: string; fg: string }>) => void;
   onEyedropperPick: (hex: string) => void;
   onClearPendingAsset: () => void;
@@ -131,8 +143,70 @@ type DragState =
     }
   | {
       kind: 'drawInk';
+      brushType: 'pen' | 'marker' | 'pencil';
       points: Array<{ x: number; y: number }>;
+    }
+  | {
+      kind: 'erase';
+      cursor: { x: number; y: number };
+      hitIds: Set<string>;
     };
+
+function distToSegment(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+function overlayHitsPoint(overlay: OverlayItem, pt: { x: number; y: number }, radius: number): boolean {
+  if (overlay.type === 'ink') {
+    const r = radius + overlay.strokeWidth * 0.6;
+    for (let i = 0; i < overlay.points.length; i++) {
+      const a = overlay.points[i];
+      if (i === 0) {
+        if (Math.hypot(pt.x - a.x, pt.y - a.y) <= r) return true;
+      } else {
+        const b = overlay.points[i - 1];
+        if (distToSegment(pt.x, pt.y, a.x, a.y, b.x, b.y) <= r) return true;
+      }
+    }
+    return false;
+  }
+  if (overlay.type === 'shape') {
+    if (overlay.shapeKind === 'line' || overlay.shapeKind === 'arrow') {
+      const x1 = overlay.x1 ?? overlay.x;
+      const y1 = overlay.y1 ?? overlay.y;
+      const x2 = overlay.x2 ?? overlay.x + overlay.width;
+      const y2 = overlay.y2 ?? overlay.y + overlay.height;
+      return distToSegment(pt.x, pt.y, x1, y1, x2, y2) <= radius + overlay.strokeWidth;
+    }
+    return (
+      pt.x >= overlay.x - radius &&
+      pt.x <= overlay.x + overlay.width + radius &&
+      pt.y >= overlay.y - radius &&
+      pt.y <= overlay.y + overlay.height + radius
+    );
+  }
+  if (overlay.type === 'highlight' || overlay.type === 'underline' || overlay.type === 'strikethrough') {
+    return (
+      pt.x >= overlay.x - radius &&
+      pt.x <= overlay.x + overlay.width + radius &&
+      pt.y >= overlay.y - radius &&
+      pt.y <= overlay.y + overlay.height + radius
+    );
+  }
+  return false;
+}
 
 function buildSmoothSvgPath(points: Array<{ x: number; y: number }>, scale: number): string {
   if (points.length === 0) return '';
@@ -166,6 +240,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   noteNumbersById,
   customFonts,
   highlightedBlockId,
+  pageShadows = true,
+  showPageCaptions = true,
+  showTextOutlines = true,
+  reviewerName = 'Reviewer',
   onSelect,
   onStartEditBlock,
   onStopEditBlock,
@@ -177,6 +255,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   onAddOverlay,
   onUpdateOverlay,
   onDeleteOverlay,
+  onEraseOverlays,
   onSampledColors,
   onEyedropperPick,
   onClearPendingAsset,
@@ -185,18 +264,22 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sampledRef = useRef<string>('');
+  const hasRenderedOnceRef = useRef<string>('');
   const [renderLoading, setRenderLoading] = useState(Boolean(page.sourceId));
   const [dragState, setDragState] = useState<DragState | null>(null);
+  const [eraserHoverPt, setEraserHoverPt] = useState<{ x: number; y: number } | null>(null);
   const [openNoteId, setOpenNoteId] = useState<string | null>(null);
   const [hoveredBlockId, setHoveredBlockId] = useState<string | null>(null);
 
   const stageW = Math.round(page.width * zoom);
   const stageH = Math.round(page.height * zoom);
 
-  // Render underlying PDF page onto high-DPI canvas
+  // Render underlying PDF page onto high-DPI canvas with smooth zoom debounce & cancellation
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+
+    const identityKey = `${page.id}_${page.sourceId || 'blank'}_${page.sourcePageNumber}_${page.rotation}`;
 
     if (!page.sourceId || !sourceBytes) {
       const ctx = canvas.getContext('2d');
@@ -206,50 +289,61 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
       }
+      hasRenderedOnceRef.current = identityKey;
       setRenderLoading(false);
       return;
     }
 
     let cancelled = false;
-    setRenderLoading(true);
+    const isFirstRenderForPage = hasRenderedOnceRef.current !== identityKey;
+    if (isFirstRenderForPage) {
+      setRenderLoading(true);
+    }
 
-    renderPdfPageToCanvas(
-      page.sourceId,
-      sourceBytes,
-      page.sourcePageNumber,
-      page.rotation,
-      zoom,
-      canvas
-    )
-      .then(() => {
-        if (cancelled) return;
-        setRenderLoading(false);
+    // Small debounce when only zoom changes so rapid zoom ticks scale the crisp bitmap smoothly without churn
+    const delayMs = isFirstRenderForPage ? 0 : 75;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      renderPdfPageToCanvas(
+        page.sourceId!,
+        sourceBytes,
+        page.sourcePageNumber,
+        page.rotation,
+        zoom,
+        canvas
+      )
+        .then((res) => {
+          if (cancelled || res.cancelled) return;
+          hasRenderedOnceRef.current = identityKey;
+          setRenderLoading(false);
 
-        // Sample true foreground/background colors once per page/rotation after extraction
-        const sampleKey = `${page.id}_${page.rotation}_${page.textBlocks.length}`;
-        if (
-          page.textExtracted &&
-          page.textBlocks.some((b) => b.isOriginal) &&
-          sampledRef.current !== sampleKey
-        ) {
-          sampledRef.current = sampleKey;
-          const sampled = sampleBlockColorsFromCanvas(
-            canvas,
-            page.textBlocks,
-            page.width,
-            page.height
-          );
-          if (sampled.size > 0) {
-            onSampledColors(page.id, sampled);
+          // Sample true foreground/background colors once per page/rotation after extraction
+          const sampleKey = `${page.id}_${page.rotation}_${page.textBlocks.length}`;
+          if (
+            page.textExtracted &&
+            page.textBlocks.some((b) => b.isOriginal) &&
+            sampledRef.current !== sampleKey
+          ) {
+            sampledRef.current = sampleKey;
+            const sampled = sampleBlockColorsFromCanvas(
+              canvas,
+              page.textBlocks,
+              page.width,
+              page.height
+            );
+            if (sampled.size > 0) {
+              onSampledColors(page.id, sampled);
+            }
           }
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setRenderLoading(false);
-      });
+        })
+        .catch(() => {
+          if (!cancelled) setRenderLoading(false);
+        });
+    }, delayMs);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [
     page.id,
@@ -403,6 +497,18 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           if (last && Math.hypot(pt.x - last.x, pt.y - last.y) < 1.2) return prev;
           return { ...prev, points: [...prev.points, pt] };
         });
+      } else if (dragState.kind === 'erase') {
+        setEraserHoverPt(pt);
+        setDragState((prev) => {
+          if (!prev || prev.kind !== 'erase') return prev;
+          const nextHits = new Set(prev.hitIds);
+          for (const ov of page.overlays) {
+            if (!nextHits.has(ov.id) && overlayHitsPoint(ov, pt, toolDefaults.eraserRadius)) {
+              nextHits.add(ov.id);
+            }
+          }
+          return { ...prev, cursor: pt, hitIds: nextHits };
+        });
       }
     };
 
@@ -493,13 +599,17 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
           tool === 'rect' ||
           tool === 'roundedRect' ||
           tool === 'ellipse' ||
+          tool === 'triangle' ||
           tool === 'line' ||
           tool === 'arrow'
         ) {
           if (Math.hypot(currX - startX, currY - startY) > 6) {
             let x2 = currX;
             let y2 = currY;
-            if (shiftKey && (tool === 'rect' || tool === 'roundedRect' || tool === 'ellipse')) {
+            if (
+              shiftKey &&
+              (tool === 'rect' || tool === 'roundedRect' || tool === 'ellipse' || tool === 'triangle')
+            ) {
               const side = Math.max(w, h);
               w = side;
               h = side;
@@ -522,7 +632,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               strokeWidth: toolDefaults.shapeStrokeWidth,
               fillColor:
                 tool === 'line' || tool === 'arrow' ? 'transparent' : toolDefaults.shapeFillColor,
-              opacity: 1,
+              opacity: toolDefaults.shapeOpacity ?? 1,
             };
             onAddOverlay(page.id, shape);
             onSelect({ pageId: page.id, kind: 'overlay', itemId: shape.id });
@@ -530,15 +640,30 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         }
       } else if (dragState.kind === 'drawInk') {
         if (dragState.points.length >= 2) {
+          const isMarker = dragState.brushType === 'marker';
+          const isPencil = dragState.brushType === 'pencil';
           const ink: InkOverlay = {
             id: createId('ink'),
             type: 'ink',
+            brushType: dragState.brushType,
             points: dragState.points,
-            strokeColor: toolDefaults.inkColor,
-            strokeWidth: toolDefaults.inkWidth,
-            opacity: 0.95,
+            strokeColor: isMarker
+              ? toolDefaults.markerColor
+              : isPencil
+              ? toolDefaults.pencilColor
+              : toolDefaults.inkColor,
+            strokeWidth: isMarker
+              ? toolDefaults.markerWidth
+              : isPencil
+              ? toolDefaults.pencilWidth
+              : toolDefaults.inkWidth,
+            opacity: isMarker ? toolDefaults.markerOpacity : isPencil ? 0.82 : 0.95,
           };
           onAddOverlay(page.id, ink);
+        }
+      } else if (dragState.kind === 'erase') {
+        if (dragState.hitIds.size > 0) {
+          onEraseOverlays(page.id, Array.from(dragState.hitIds));
         }
       }
 
@@ -551,7 +676,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
     };
-  }, [dragState, page, zoom, toolDefaults]);
+  }, [dragState, page, zoom, toolDefaults, onEraseOverlays]);
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -604,7 +729,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
         x: pt.x,
         y: pt.y,
         color: toolDefaults.noteColor,
-        author: 'Reviewer',
+        author: reviewerName || 'Reviewer',
         content: '',
         createdAt: Date.now(),
       };
@@ -614,10 +739,25 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       return;
     }
 
-    if (activeTool === 'ink') {
+    if (activeTool === 'ink' || activeTool === 'marker' || activeTool === 'pencil') {
       e.stopPropagation();
       onStopEditBlock();
-      setDragState({ kind: 'drawInk', points: [pt] });
+      const brushType =
+        activeTool === 'marker' ? 'marker' : activeTool === 'pencil' ? 'pencil' : 'pen';
+      setDragState({ kind: 'drawInk', brushType, points: [pt] });
+      return;
+    }
+
+    if (activeTool === 'eraser') {
+      e.stopPropagation();
+      onStopEditBlock();
+      const hitIds = new Set<string>();
+      for (const ov of page.overlays) {
+        if (overlayHitsPoint(ov, pt, toolDefaults.eraserRadius)) {
+          hitIds.add(ov.id);
+        }
+      }
+      setDragState({ kind: 'erase', cursor: pt, hitIds });
       return;
     }
 
@@ -629,6 +769,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       activeTool === 'rect' ||
       activeTool === 'roundedRect' ||
       activeTool === 'ellipse' ||
+      activeTool === 'triangle' ||
       activeTool === 'line' ||
       activeTool === 'arrow'
     ) {
@@ -655,6 +796,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   const getCursorClass = () => {
     if (eyedropperActive) return 'cursor-crosshair';
     if (activeTool === 'hand') return 'cursor-grab active:cursor-grabbing';
+    if (activeTool === 'eraser') return 'cursor-none';
     if (pendingAsset && (activeTool === 'signature' || activeTool === 'image'))
       return 'cursor-copy';
     if (
@@ -663,9 +805,12 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
       activeTool === 'underline' ||
       activeTool === 'strikethrough' ||
       activeTool === 'ink' ||
+      activeTool === 'marker' ||
+      activeTool === 'pencil' ||
       activeTool === 'rect' ||
       activeTool === 'roundedRect' ||
       activeTool === 'ellipse' ||
+      activeTool === 'triangle' ||
       activeTool === 'line' ||
       activeTool === 'arrow' ||
       activeTool === 'note'
@@ -678,25 +823,37 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   const pageSearchBlockIds = new Set(searchMatches.map((m) => m.blockId));
 
   return (
-    <div className="flex flex-col items-center">
+    <div className="flex flex-col items-center shrink-0">
       {/* Subtle unboxed page caption */}
-      <div
-        className="flex items-center justify-between text-[11px] text-[#6B7280] mb-1.5 px-0.5 select-none"
-        style={{ width: stageW }}
-      >
-        <span className="font-mono tabular-nums">Page {pageIndex + 1}</span>
-        <span className="font-mono tabular-nums">
-          {Math.round(page.width)} × {Math.round(page.height)} pt
-          {page.rotation !== 0 ? ` · ${page.rotation}°` : ''}
-        </span>
-      </div>
+      {showPageCaptions && (
+        <div
+          className="flex items-center justify-between text-[11px] text-[var(--color-ink-muted)] mb-1.5 px-0.5 select-none"
+          style={{ width: stageW }}
+        >
+          <span className="font-mono tabular-nums">Page {pageIndex + 1}</span>
+          <span className="font-mono tabular-nums">
+            {Math.round(page.width)} × {Math.round(page.height)} pt
+            {page.rotation !== 0 ? ` · ${page.rotation}°` : ''}
+          </span>
+        </div>
+      )}
 
       {/* Interactive Paper Sheet */}
       <div
         ref={containerRef}
         data-page-id={page.id}
         onPointerDown={handleStagePointerDown}
-        className={`relative bg-white pdf-paper-shadow select-none overflow-visible ${getCursorClass()}`}
+        onPointerMove={(e) => {
+          if (activeTool === 'eraser') {
+            setEraserHoverPt(clientToPagePt(e.clientX, e.clientY));
+          }
+        }}
+        onPointerLeave={() => {
+          if (activeTool === 'eraser') setEraserHoverPt(null);
+        }}
+        className={`relative bg-white select-none overflow-visible shrink-0 ${
+          pageShadows ? 'pdf-paper-shadow' : 'ring-1 ring-[var(--color-border-hairline)]'
+        } ${getCursorClass()}`}
         style={{ width: stageW, height: stageH }}
       >
         {/* 1. High-DPI PDF Canvas */}
@@ -903,8 +1060,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                 style={{
                   left: block.x * zoom,
                   top: block.y * zoom,
-                  width: Math.max(24, block.width * zoom),
-                  minHeight: Math.max(14, block.height * zoom),
+                  width: Math.max(4, block.width * zoom),
+                  minHeight: Math.max(4, block.height * zoom),
                   backgroundColor: isAiHovered
                     ? 'rgba(29, 78, 216, 0.16)'
                     : isActiveSearchHit
@@ -913,14 +1070,14 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                     ? 'rgba(245, 158, 11, 0.24)'
                     : explicitBg,
                   outline: isEditing
-                    ? '1.5px solid #1D4ED8'
+                    ? '1.5px solid var(--color-accent)'
                     : isSelected || isAiHovered
-                    ? '1.5px solid #1D4ED8'
+                    ? '1.5px solid var(--color-accent)'
                     : isActiveSearchHit
-                    ? '1.5px solid #1D4ED8'
+                    ? '1.5px solid var(--color-accent)'
                     : isHovered && activeTool === 'editText'
                     ? '1px dashed #64748B'
-                    : activeTool === 'editText'
+                    : activeTool === 'editText' && showTextOutlines
                     ? '1px dashed rgba(148, 163, 184, 0.35)'
                     : 'none',
                   outlineOffset: '1px',
@@ -1134,11 +1291,15 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                 selection?.pageId === page.id &&
                 selection.kind === 'overlay' &&
                 selection.itemId === ink.id;
+              const isMarkedForErase =
+                dragState?.kind === 'erase' && dragState.hitIds.has(ink.id);
               const interactive = activeTool === 'select' || activeTool === 'editText';
               const d = buildSmoothSvgPath(ink.points, zoom);
+              const isMarker = ink.brushType === 'marker';
               return (
                 <g
                   key={ink.id}
+                  style={{ mixBlendMode: isMarker ? 'multiply' : 'normal' }}
                   className={interactive ? 'pointer-events-auto cursor-move' : 'pointer-events-none'}
                   onPointerDown={(e) => {
                     if (!interactive) return;
@@ -1177,10 +1338,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                   <path
                     d={d}
                     fill="none"
-                    stroke={ink.strokeColor}
-                    strokeOpacity={ink.opacity}
+                    stroke={isMarkedForErase ? '#EF4444' : ink.strokeColor}
+                    strokeOpacity={isMarkedForErase ? 0.3 : ink.opacity}
                     strokeWidth={ink.strokeWidth * zoom}
-                    strokeLinecap="round"
+                    strokeLinecap={isMarker ? 'square' : 'round'}
                     strokeLinejoin="round"
                   />
                 </g>
@@ -1263,11 +1424,15 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                 );
               }
 
+              const isMarkedForErase =
+                dragState?.kind === 'erase' && dragState.hitIds.has(shape.id);
+
               return (
                 <g
                   key={shape.id}
                   className={interactive ? 'pointer-events-auto cursor-move' : 'pointer-events-none'}
                   onPointerDown={onShapeDown}
+                  opacity={isMarkedForErase ? 0.3 : 1}
                 >
                   {shape.shapeKind === 'ellipse' ? (
                     <ellipse
@@ -1278,6 +1443,15 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                       fill={fill}
                       stroke={shape.strokeColor}
                       strokeWidth={shape.strokeWidth * zoom}
+                      opacity={shape.opacity}
+                    />
+                  ) : shape.shapeKind === 'triangle' ? (
+                    <polygon
+                      points={`${(shape.x + shape.width / 2) * zoom},${shape.y * zoom} ${(shape.x + shape.width) * zoom},${(shape.y + shape.height) * zoom} ${shape.x * zoom},${(shape.y + shape.height) * zoom}`}
+                      fill={fill}
+                      stroke={shape.strokeColor}
+                      strokeWidth={shape.strokeWidth * zoom}
+                      strokeLinejoin="round"
                       opacity={shape.opacity}
                     />
                   ) : (
@@ -1309,18 +1483,51 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
               );
             })}
 
-          {/* Live drawing preview for Ink */}
-          {dragState?.kind === 'drawInk' && (
-            <path
-              d={buildSmoothSvgPath(dragState.points, zoom)}
-              fill="none"
-              stroke={toolDefaults.inkColor}
-              strokeWidth={toolDefaults.inkWidth * zoom}
-              strokeOpacity={0.9}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          )}
+          {/* Live drawing preview for Pen / Marker / Pencil */}
+          {dragState?.kind === 'drawInk' && (() => {
+            const isMarker = dragState.brushType === 'marker';
+            const isPencil = dragState.brushType === 'pencil';
+            return (
+              <path
+                d={buildSmoothSvgPath(dragState.points, zoom)}
+                fill="none"
+                stroke={
+                  isMarker
+                    ? toolDefaults.markerColor
+                    : isPencil
+                    ? toolDefaults.pencilColor
+                    : toolDefaults.inkColor
+                }
+                strokeWidth={
+                  (isMarker
+                    ? toolDefaults.markerWidth
+                    : isPencil
+                    ? toolDefaults.pencilWidth
+                    : toolDefaults.inkWidth) * zoom
+                }
+                strokeOpacity={isMarker ? toolDefaults.markerOpacity : isPencil ? 0.82 : 0.9}
+                strokeLinecap={isMarker ? 'square' : 'round'}
+                strokeLinejoin="round"
+                style={{ mixBlendMode: isMarker ? 'multiply' : 'normal' }}
+              />
+            );
+          })()}
+
+          {/* Eraser Cursor Ring */}
+          {activeTool === 'eraser' && (dragState?.kind === 'erase' ? dragState.cursor : eraserHoverPt) && (() => {
+            const pt = dragState?.kind === 'erase' ? dragState.cursor : eraserHoverPt!;
+            return (
+              <circle
+                cx={pt.x * zoom}
+                cy={pt.y * zoom}
+                r={Math.max(5, toolDefaults.eraserRadius * zoom)}
+                fill="rgba(239, 68, 68, 0.12)"
+                stroke="#DC2626"
+                strokeWidth={1.5}
+                strokeDasharray="3 2"
+              />
+            );
+          })()}
 
           {/* Live drawing preview for Boxes / Highlights / Shapes */}
           {dragState?.kind === 'drawBox' && (() => {
@@ -1329,7 +1536,10 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
             let y = Math.min(startY, currY);
             let w = Math.abs(currX - startX);
             let h = Math.abs(currY - startY);
-            if (shiftKey && (tool === 'rect' || tool === 'roundedRect' || tool === 'ellipse')) {
+            if (
+              shiftKey &&
+              (tool === 'rect' || tool === 'roundedRect' || tool === 'ellipse' || tool === 'triangle')
+            ) {
               const s = Math.max(w, h);
               w = s;
               h = s;
@@ -1346,6 +1556,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                   y2={currY * zoom}
                   stroke={toolDefaults.shapeStrokeColor}
                   strokeWidth={toolDefaults.shapeStrokeWidth * zoom}
+                  strokeOpacity={toolDefaults.shapeOpacity ?? 1}
                   strokeDasharray="4 3"
                 />
               );
@@ -1360,6 +1571,19 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                   fill={toolDefaults.shapeFillColor === 'transparent' ? 'none' : toolDefaults.shapeFillColor}
                   stroke={toolDefaults.shapeStrokeColor}
                   strokeWidth={toolDefaults.shapeStrokeWidth * zoom}
+                  opacity={toolDefaults.shapeOpacity ?? 1}
+                />
+              );
+            }
+            if (tool === 'triangle') {
+              return (
+                <polygon
+                  points={`${(x + w / 2) * zoom},${y * zoom} ${(x + w) * zoom},${(y + h) * zoom} ${x * zoom},${(y + h) * zoom}`}
+                  fill={toolDefaults.shapeFillColor === 'transparent' ? 'none' : toolDefaults.shapeFillColor}
+                  stroke={toolDefaults.shapeStrokeColor}
+                  strokeWidth={toolDefaults.shapeStrokeWidth * zoom}
+                  strokeLinejoin="round"
+                  opacity={toolDefaults.shapeOpacity ?? 1}
                 />
               );
             }
@@ -1397,6 +1621,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
                     : toolDefaults.shapeStrokeColor
                 }
                 strokeWidth={tool === 'addText' ? 1.5 : toolDefaults.shapeStrokeWidth * zoom}
+                opacity={tool === 'addText' ? 1 : toolDefaults.shapeOpacity ?? 1}
                 strokeDasharray={tool === 'addText' ? '4 3' : undefined}
               />
             );

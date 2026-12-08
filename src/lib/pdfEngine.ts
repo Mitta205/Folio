@@ -86,8 +86,16 @@ export async function getSourcePageMeta(
   return meta;
 }
 
+const activeRenderTasks = new WeakMap<
+  HTMLCanvasElement,
+  { cancel: () => void; token: number }
+>();
+let renderTokenSeq = 0;
+
 /**
  * Renders a PDF page onto a target HTMLCanvasElement at the desired scale and rotation.
+ * Uses per-canvas cancellation + atomic offscreen blitting so rapid zoom changes
+ * never race, flicker white, or corrupt canvas dimensions.
  */
 export async function renderPdfPageToCanvas(
   sourceId: string,
@@ -96,29 +104,89 @@ export async function renderPdfPageToCanvas(
   rotation: RotationAngle,
   scale: number,
   canvas: HTMLCanvasElement
-): Promise<{ width: number; height: number; dpr: number }> {
+): Promise<{ width: number; height: number; dpr: number; cancelled?: boolean }> {
+  const prev = activeRenderTasks.get(canvas);
+  if (prev) {
+    prev.cancel();
+  }
+
+  const token = ++renderTokenSeq;
+  let pdfRenderTask: pdfjsLib.RenderTask | null = null;
+  let isCancelled = false;
+
+  const entry = {
+    token,
+    cancel: () => {
+      isCancelled = true;
+      try {
+        pdfRenderTask?.cancel();
+      } catch {
+        // Ignore already-completed cancellation
+      }
+    },
+  };
+  activeRenderTasks.set(canvas, entry);
+
   const doc = await getPdfJsDocument(sourceId, bytes);
+  if (isCancelled || activeRenderTasks.get(canvas)?.token !== token) {
+    return { width: 0, height: 0, dpr: 1, cancelled: true };
+  }
+
   const page = await doc.getPage(pageNumber);
+  if (isCancelled || activeRenderTasks.get(canvas)?.token !== token) {
+    return { width: 0, height: 0, dpr: 1, cancelled: true };
+  }
+
   const effectiveRotation = ((page.rotate || 0) + rotation) % 360;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const viewport = page.getViewport({ scale: scale * dpr, rotation: effectiveRotation });
 
-  canvas.width = Math.ceil(viewport.width);
-  canvas.height = Math.ceil(viewport.height);
+  const targetW = Math.max(1, Math.ceil(viewport.width));
+  const targetH = Math.max(1, Math.ceil(viewport.height));
 
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('Could not acquire 2D canvas context');
+  // Render onto an offscreen canvas first so the visible page stays crisp and never flashes blank during zoom
+  const offscreen = document.createElement('canvas');
+  offscreen.width = targetW;
+  offscreen.height = targetH;
+  const offCtx = offscreen.getContext('2d', { willReadFrequently: true });
+  if (!offCtx) throw new Error('Could not acquire 2D canvas context');
 
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  offCtx.fillStyle = '#FFFFFF';
+  offCtx.fillRect(0, 0, targetW, targetH);
 
-  const renderTask = page.render({
-    canvasContext: ctx,
-    canvas,
+  pdfRenderTask = page.render({
+    canvasContext: offCtx,
+    canvas: offscreen,
     viewport,
   });
 
-  await renderTask.promise;
+  try {
+    await pdfRenderTask.promise;
+  } catch (err) {
+    if (
+      isCancelled ||
+      (err && typeof err === 'object' && 'name' in err && (err as { name?: string }).name === 'RenderingCancelledException')
+    ) {
+      return { width: 0, height: 0, dpr, cancelled: true };
+    }
+    throw err;
+  }
+
+  if (isCancelled || activeRenderTasks.get(canvas)?.token !== token) {
+    return { width: 0, height: 0, dpr, cancelled: true };
+  }
+
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (ctx) {
+    ctx.drawImage(offscreen, 0, 0);
+  }
+
+  if (activeRenderTasks.get(canvas)?.token === token) {
+    activeRenderTasks.delete(canvas);
+  }
+
   return {
     width: viewport.width / dpr,
     height: viewport.height / dpr,

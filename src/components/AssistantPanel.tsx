@@ -25,7 +25,6 @@ import {
 
 interface AssistantPanelProps {
   status: AssistantStatusResponse | null;
-  provider: 'openrouter' | 'builtin';
   selectedModel: string;
   hasSelectedBlock: boolean;
   activePageNumber: number;
@@ -33,7 +32,6 @@ interface AssistantPanelProps {
   messages: AssistantMessage[];
   busy: boolean;
   error: string | null;
-  onChangeProvider: (provider: 'openrouter' | 'builtin') => void;
   onChangeModel: (model: string) => void;
   onConnectOpenRouter: () => void;
   onDisconnectOpenRouter: () => void;
@@ -68,7 +66,6 @@ function formatPromptPrice(pricePerMillion?: number): string | null {
 
 export const AssistantPanel: React.FC<AssistantPanelProps> = ({
   status,
-  provider,
   selectedModel,
   hasSelectedBlock,
   activePageNumber,
@@ -76,7 +73,6 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
   messages,
   busy,
   error,
-  onChangeProvider,
   onChangeModel,
   onConnectOpenRouter,
   onDisconnectOpenRouter,
@@ -123,10 +119,12 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
     return () => document.removeEventListener('mousedown', onPointerDown);
   }, [modelPickerOpen]);
 
+  const openrouterConnected = Boolean(status?.openrouterConnected);
+
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
     const cleaned = prompt.trim();
-    if (!cleaned || busy) return;
+    if (!cleaned || busy || !openrouterConnected) return;
     setPrompt('');
     onRunRequest({
       action: composerAction === 'summarize' ? 'summarize' : 'edit',
@@ -172,8 +170,6 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
     return !allOpenRouterModels.some((m) => m.id.toLowerCase() === trimmed.toLowerCase());
   }, [modelQuery, allOpenRouterModels]);
 
-  const openrouterConnected = Boolean(status?.openrouterConnected);
-
   const selectModel = (modelId: string) => {
     onChangeModel(modelId);
     setModelPickerOpen(false);
@@ -181,52 +177,34 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-white">
-      {/* Provider & OAuth Connection Section */}
-      <div className="px-4 py-3 border-b border-[#E2E5EC] space-y-2.5 shrink-0">
-        <div className="grid grid-cols-2 h-8 bg-[#F8F9FB] border border-[#E2E5EC] rounded-md p-0.5 gap-0.5 text-[11px]">
-          <button
-            type="button"
-            onClick={() => onChangeProvider('builtin')}
-            className={`rounded font-medium transition-colors whitespace-nowrap ${
-              provider === 'builtin'
-                ? 'bg-white text-[#111827] shadow-xs'
-                : 'text-[#6B7280] hover:text-[#111827]'
-            }`}
-          >
-            Built-in Model
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeProvider('openrouter')}
-            className={`rounded font-medium transition-colors whitespace-nowrap ${
-              provider === 'openrouter'
-                ? 'bg-white text-[#111827] shadow-xs'
-                : 'text-[#6B7280] hover:text-[#111827]'
-            }`}
-          >
-            OpenRouter{openrouterConnected ? ' · On' : ''}
-          </button>
+    <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-white dark:bg-[#161B26]">
+      {/* OpenRouter OAuth Connection Section */}
+      <div className="px-4 py-3 border-b border-[#E2E5EC] dark:border-[#273043] space-y-2.5 shrink-0">
+        <div className="flex items-center justify-between text-[11px]">
+          <span className="font-semibold text-[#111827] dark:text-[#F1F5F9]">OpenRouter</span>
+          {openrouterConnected ? (
+            <div className="flex items-center gap-2">
+              <span className="text-[#16A34A] dark:text-[#4ADE80] font-medium">
+                {status?.openrouterSource === 'oauth' ? 'Connected · Saved' : 'Connected · Env'}
+              </span>
+              {status?.openrouterSource === 'oauth' && (
+                <button
+                  type="button"
+                  onClick={onDisconnectOpenRouter}
+                  className="text-[#6B7280] hover:text-[#DC2626] dark:text-[#94A3B8] dark:hover:text-[#F87171] inline-flex items-center gap-1 transition-colors"
+                >
+                  <Unlink className="w-3 h-3" />
+                  Disconnect
+                </button>
+              )}
+            </div>
+          ) : (
+            <span className="text-[#6B7280] dark:text-[#94A3B8]">Not connected</span>
+          )}
         </div>
 
-        {provider === 'openrouter' ? (
-          openrouterConnected ? (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[#16A34A] font-medium">
-                  Connected ({status?.openrouterSource === 'oauth' ? 'OAuth' : 'Env'})
-                </span>
-                {status?.openrouterSource === 'oauth' && (
-                  <button
-                    type="button"
-                    onClick={onDisconnectOpenRouter}
-                    className="text-[#6B7280] hover:text-[#DC2626] inline-flex items-center gap-1 transition-colors"
-                  >
-                    <Unlink className="w-3 h-3" />
-                    Disconnect
-                  </button>
-                )}
-              </div>
+        {openrouterConnected ? (
+          <div className="space-y-2">
 
               {/* Searchable Live OpenRouter Model Picker */}
               <div ref={pickerRef} className="relative">
@@ -393,28 +371,20 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
               </div>
             </div>
           ) : (
-            <div className="space-y-2 bg-[#F8F9FB] border border-[#E2E5EC] rounded-lg p-2.5">
-              <p className="text-[11px] leading-relaxed text-[#4B5563]">
-                Connect your OpenRouter account via OAuth popup to choose from DeepSeek V4.1 Flash, Claude Sonnet 5.5, GPT-6.2, Gemini 3.8, and {allOpenRouterModels.length > 20 ? `${allOpenRouterModels.length}+` : 'hundreds of'} live models.
+            <div className="space-y-2 bg-[#F8F9FB] dark:bg-[#1E2534] border border-[#E2E5EC] dark:border-[#2C374D] rounded-lg p-2.5">
+              <p className="text-[11px] leading-relaxed text-[#4B5563] dark:text-[#CBD5E1]">
+                Connect your OpenRouter account via OAuth popup to run summaries, edits, and glyph synthesis across {allOpenRouterModels.length > 20 ? `${allOpenRouterModels.length}+` : 'hundreds of'} live models. Your connection is saved automatically.
               </p>
               <button
                 type="button"
                 onClick={onConnectOpenRouter}
-                className="w-full h-8 px-3 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] rounded-md flex items-center justify-center gap-1.5 transition-colors"
+                className="w-full h-8 px-3 text-xs font-medium text-white bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] rounded-md flex items-center justify-center gap-1.5 transition-colors"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 Connect OpenRouter
               </button>
             </div>
-          )
-        ) : (
-          <div className="flex items-center justify-between text-[11px] text-[#6B7280]">
-            <span>Zero-setup document assistant</span>
-            <span className={status?.builtinReady ? 'text-[#16A34A] font-medium' : 'text-[#D97706]'}>
-              {status?.builtinReady ? 'Ready' : 'Check secret'}
-            </span>
-          </div>
-        )}
+          )}
       </div>
 
       {/* Scope & Quick Presets */}
@@ -472,7 +442,8 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !openrouterConnected}
+            title={!openrouterConnected ? 'Connect OpenRouter above first' : undefined}
             onClick={() =>
               onRunRequest({
                 action: 'summarize',
@@ -480,14 +451,15 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
                 scope: scope === 'selected' ? 'document' : scope,
               })
             }
-            className="h-7 px-2 text-[11px] font-medium text-[#111827] bg-[#F8F9FB] hover:bg-[#ECEFF4] border border-[#E2E5EC] rounded-md flex items-center justify-center gap-1 whitespace-nowrap disabled:opacity-40 transition-colors"
+            className="h-7 px-2 text-[11px] font-medium text-[#111827] dark:text-[#F1F5F9] bg-[#F8F9FB] dark:bg-[#1E2534] hover:bg-[#ECEFF4] dark:hover:bg-[#273043] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md flex items-center justify-center gap-1 whitespace-nowrap disabled:opacity-40 transition-colors"
           >
-            <FileText className="w-3 h-3 text-[#4B5563]" />
+            <FileText className="w-3 h-3 text-[#4B5563] dark:text-[#94A3B8]" />
             Summarize
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !openrouterConnected}
+            title={!openrouterConnected ? 'Connect OpenRouter above first' : undefined}
             onClick={() =>
               onRunRequest({
                 action: 'edit',
@@ -495,14 +467,15 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
                 scope,
               })
             }
-            className="h-7 px-2 text-[11px] font-medium text-[#111827] bg-[#F8F9FB] hover:bg-[#ECEFF4] border border-[#E2E5EC] rounded-md flex items-center justify-center gap-1 whitespace-nowrap disabled:opacity-40 transition-colors"
+            className="h-7 px-2 text-[11px] font-medium text-[#111827] dark:text-[#F1F5F9] bg-[#F8F9FB] dark:bg-[#1E2534] hover:bg-[#ECEFF4] dark:hover:bg-[#273043] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md flex items-center justify-center gap-1 whitespace-nowrap disabled:opacity-40 transition-colors"
           >
-            <Wand2 className="w-3 h-3 text-[#4B5563]" />
+            <Wand2 className="w-3 h-3 text-[#4B5563] dark:text-[#94A3B8]" />
             Proofread
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !openrouterConnected}
+            title={!openrouterConnected ? 'Connect OpenRouter above first' : undefined}
             onClick={() =>
               onRunRequest({
                 action: 'edit',
@@ -510,13 +483,14 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
                 scope,
               })
             }
-            className="h-7 px-2 text-[11px] font-medium text-[#111827] bg-[#F8F9FB] hover:bg-[#ECEFF4] border border-[#E2E5EC] rounded-md whitespace-nowrap disabled:opacity-40 transition-colors"
+            className="h-7 px-2 text-[11px] font-medium text-[#111827] dark:text-[#F1F5F9] bg-[#F8F9FB] dark:bg-[#1E2534] hover:bg-[#ECEFF4] dark:hover:bg-[#273043] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md whitespace-nowrap disabled:opacity-40 transition-colors"
           >
             Make Concise
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !openrouterConnected}
+            title={!openrouterConnected ? 'Connect OpenRouter above first' : undefined}
             onClick={() =>
               onRunRequest({
                 action: 'edit',
@@ -524,7 +498,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
                 scope,
               })
             }
-            className="h-7 px-2 text-[11px] font-medium text-[#111827] bg-[#F8F9FB] hover:bg-[#ECEFF4] border border-[#E2E5EC] rounded-md whitespace-nowrap disabled:opacity-40 transition-colors"
+            className="h-7 px-2 text-[11px] font-medium text-[#111827] dark:text-[#F1F5F9] bg-[#F8F9FB] dark:bg-[#1E2534] hover:bg-[#ECEFF4] dark:hover:bg-[#273043] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md whitespace-nowrap disabled:opacity-40 transition-colors"
           >
             Formal Tone
           </button>
@@ -745,6 +719,7 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
           <textarea
             rows={2}
             value={prompt}
+            disabled={!openrouterConnected}
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
@@ -753,17 +728,19 @@ export const AssistantPanel: React.FC<AssistantPanelProps> = ({
               }
             }}
             placeholder={
-              composerAction === 'edit'
+              !openrouterConnected
+                ? 'Connect OpenRouter above to run AI actions...'
+                : composerAction === 'edit'
                 ? 'e.g. Rewrite the executive summary to be punchier...'
                 : 'e.g. Summarize key payment terms and deadlines...'
             }
-            className="flex-1 px-2.5 py-2 text-xs bg-white border border-[#E2E5EC] rounded-md text-[#111827] resize-none focus:outline-none focus:border-[#1D4ED8]"
+            className="flex-1 px-2.5 py-2 text-xs bg-white dark:bg-[#1E2534] border border-[#E2E5EC] dark:border-[#2C374D] rounded-md text-[#111827] dark:text-[#F1F5F9] resize-none focus:outline-none focus:border-[var(--color-accent)] disabled:opacity-60"
           />
           <button
             type="submit"
-            disabled={busy || !prompt.trim()}
+            disabled={busy || !prompt.trim() || !openrouterConnected}
             aria-label="Send assistant request"
-            className="h-9 w-9 shrink-0 rounded-md bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-40 text-white flex items-center justify-center transition-colors"
+            className="h-9 w-9 shrink-0 rounded-md bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] disabled:opacity-40 text-white flex items-center justify-center transition-colors"
           >
             <Send className="w-3.5 h-3.5" />
           </button>

@@ -14,7 +14,7 @@ import {
   rgb,
 } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
-import { PdfFontDescriptorInfo, StudioDocument } from '../types/pdf';
+import { CustomFontAsset, PdfFontDescriptorInfo, StudioDocument } from '../types/pdf';
 import { parsePdfFontName } from './fontRegistry';
 import { getPageRawPdfFonts, matchRawPdfFontRecord } from './pdfFontInspector';
 
@@ -3101,6 +3101,245 @@ export function triggerOtfDownload(bytes: Uint8Array, fileName: string): void {
   a.click();
   document.body.removeChild(a);
   window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+/**
+ * Inspects stored CustomFontAsset binaries (.otf / .ttf) — including previously retrieved
+ * Hybrid Fonts — using opentype.js and hydrates them into a complete HybridRetrievalResult
+ * with all glyphs, per-style variants, metrics, stem widths, and provenance metadata so they
+ * remain fully viewable, testable, and downloadable anytime in the Fonts workspace.
+ */
+export function inspectStoredCustomFontAssets(
+  familyName: string,
+  assets: CustomFontAsset[]
+): HybridRetrievalResult {
+  const emptyStyleMap = (variant: FontStyleVariant): Record<string, RetrievedGlyph> => {
+    const map: Record<string, RetrievedGlyph> = {};
+    for (const ch of TARGET_CHARSET) {
+      map[ch] = {
+        char: ch,
+        unicode: ch.charCodeAt(0),
+        origin: 'missing',
+        styleVariant: variant,
+        advanceWidth: 560,
+        commands: [],
+        pathString: '',
+        presentInDocumentText: false,
+      };
+    }
+    return map;
+  };
+
+  const glyphsByStyle: Record<FontStyleVariant, Record<string, RetrievedGlyph>> = {
+    regular: emptyStyleMap('regular'),
+    bold: emptyStyleMap('bold'),
+    italic: emptyStyleMap('italic'),
+    boldItalic: emptyStyleMap('boldItalic'),
+  };
+
+  const styleNamesMap: Record<FontStyleVariant, Set<string>> = {
+    regular: new Set(),
+    bold: new Set(),
+    italic: new Set(),
+    boldItalic: new Set(),
+  };
+
+  const styleStemSamples: Record<FontStyleVariant, number[]> = {
+    regular: [],
+    bold: [],
+    italic: [],
+    boldItalic: [],
+  };
+
+  let metricsAscender = 800;
+  let metricsDescender = -200;
+  let metricsCapHeight = 700;
+  let metricsXHeight = 520;
+  let hasRegularMetrics = false;
+  let totalAdv = 0;
+  let totalAdvCount = 0;
+
+  let persistedSourceNote: string | undefined;
+  let persistedEstimatedStem: number | undefined;
+  const rawPdfFontsSet = new Set<string>();
+
+  for (const asset of assets) {
+    if (asset.hybridMetadata?.sourceNote && !persistedSourceNote) {
+      persistedSourceNote = asset.hybridMetadata.sourceNote;
+    }
+    if (asset.hybridMetadata?.estimatedRegularStemWidth && !persistedEstimatedStem) {
+      persistedEstimatedStem = asset.hybridMetadata.estimatedRegularStemWidth;
+    }
+    if (asset.hybridMetadata?.rawPdfFonts) {
+      for (const rf of asset.hybridMetadata.rawPdfFonts) rawPdfFontsSet.add(rf);
+    }
+
+    let otFont: opentype.Font | null = null;
+    try {
+      const ab = asset.bytes.buffer.slice(
+        asset.bytes.byteOffset,
+        asset.bytes.byteOffset + asset.bytes.byteLength
+      );
+      otFont = opentype.parse(ab);
+    } catch {
+      continue;
+    }
+
+    const otFlags = detectOpenTypeStyleFlags(otFont);
+    const nameHint = `${asset.fileName} ${asset.familyName}`;
+    const isBold =
+      (asset.fontWeight !== undefined && asset.fontWeight >= 600) ||
+      (asset.fontWeight === undefined && (otFlags.bold || BOLD_NAME_RE.test(nameHint)));
+    const isItalic =
+      asset.fontStyle === 'italic' ||
+      (asset.fontStyle === undefined && (otFlags.italic || ITALIC_NAME_RE.test(nameHint)));
+
+    const variant: FontStyleVariant =
+      isBold && isItalic ? 'boldItalic' : isBold ? 'bold' : isItalic ? 'italic' : 'regular';
+
+    styleNamesMap[variant].add(asset.fileName);
+
+    const upm = otFont.unitsPerEm || 1000;
+    const scale = 1000 / upm;
+
+    if (!hasRegularMetrics || variant === 'regular') {
+      if (otFont.ascender) metricsAscender = Math.round(otFont.ascender * scale);
+      if (otFont.descender) metricsDescender = Math.round(otFont.descender * scale);
+      const os2 = otFont.tables?.os2 as { sCapHeight?: number; sxHeight?: number } | undefined;
+      if (os2?.sCapHeight) metricsCapHeight = Math.round(os2.sCapHeight * scale);
+      if (os2?.sxHeight) metricsXHeight = Math.round(os2.sxHeight * scale);
+      if (variant === 'regular') hasRegularMetrics = true;
+    }
+
+    const savedOrigins = asset.hybridMetadata?.glyphOrigins;
+    const targetMap = glyphsByStyle[variant];
+
+    for (let gid = 1; gid < otFont.glyphs.length; gid++) {
+      const g = otFont.glyphs.get(gid);
+      if (!g) continue;
+      let ch: string | null = null;
+      if (g.unicode) {
+        const candidate = String.fromCharCode(g.unicode);
+        if (isSupportedExtractableChar(candidate)) ch = candidate;
+      }
+      if (!ch) {
+        ch = glyphNameToChar(g.name);
+      }
+      if (!ch || !isSupportedExtractableChar(ch)) continue;
+
+      const commands = scaleOpenTypeCommands(g, scale);
+      if (commands.length < 3) continue;
+      const bbox = computeCommandsBBox(commands);
+      if (!bbox || (bbox.maxX - bbox.minX < 2 && bbox.maxY - bbox.minY < 2)) continue;
+
+      const rawAdv = g.advanceWidth
+        ? Math.round(g.advanceWidth * scale)
+        : Math.max(220, Math.round(bbox.maxX + Math.max(40, bbox.minX)));
+      const adv = Math.max(160, Math.min(1300, rawAdv));
+
+      if (variant === 'regular') {
+        totalAdv += adv;
+        totalAdvCount++;
+        if (ch === 'H' && bbox.maxY > 0) metricsCapHeight = Math.round(bbox.maxY);
+        if (ch === 'x' && bbox.maxY > 0) metricsXHeight = Math.round(bbox.maxY);
+      }
+
+      const origin: GlyphOrigin = savedOrigins?.[ch] === 'ai' ? 'ai' : 'pdf';
+      targetMap[ch] = {
+        char: ch,
+        unicode: ch.charCodeAt(0),
+        origin,
+        styleVariant: variant,
+        advanceWidth: adv,
+        commands,
+        pathString: commandsToPathString(commands),
+        presentInDocumentText: origin === 'pdf',
+      };
+
+      if (STEM_PROBE_CHARS.has(ch)) {
+        const measured = measureGlyphStemAndSlant(commands);
+        if (measured?.stemWidth) {
+          styleStemSamples[variant].push(measured.stemWidth);
+        }
+      }
+    }
+  }
+
+  const styleStemWidths: Partial<Record<FontStyleVariant, number>> = {};
+  const detectedStyles: DetectedFontStyleInfo[] = [];
+
+  for (const variant of ['regular', 'bold', 'italic', 'boldItalic'] as FontStyleVariant[]) {
+    const map = glyphsByStyle[variant];
+    const count = Object.values(map).filter(
+      (g) => g.origin !== 'missing' && g.commands.length >= 3
+    ).length;
+    const medStem = medianOf(styleStemSamples[variant]);
+    if (medStem !== undefined) {
+      styleStemWidths[variant] = Math.round(medStem);
+    }
+    if (count > 0) {
+      detectedStyles.push({
+        variant,
+        label: FONT_STYLE_LABELS[variant],
+        glyphCount: count,
+        fontNames: Array.from(styleNamesMap[variant]),
+        stemWidth: styleStemWidths[variant],
+      });
+    }
+  }
+
+  const activeStyle: FontStyleVariant = detectedStyles.some((s) => s.variant === 'regular')
+    ? 'regular'
+    : detectedStyles[0]?.variant || 'regular';
+
+  const activeMap = glyphsByStyle[activeStyle];
+  const extractedChars: string[] = [];
+  const missingChars: string[] = [];
+  for (const ch of TARGET_CHARSET) {
+    const g = activeMap[ch];
+    if (g && g.origin !== 'missing' && g.commands.length >= 3) {
+      extractedChars.push(ch);
+    } else {
+      missingChars.push(ch);
+    }
+  }
+
+  const estimatedRegularStemWidth =
+    styleStemWidths.regular || persistedEstimatedStem || 86;
+
+  const totalBytes = assets.reduce((sum, a) => sum + (a.bytes?.byteLength || 0), 0);
+  const totalKb = Math.max(1, Math.round(totalBytes / 1024));
+  const isHybrid = assets.some(
+    (a) => a.hybridMetadata?.isHybrid || a.fileName.endsWith('-Hybrid.otf')
+  );
+
+  const fallbackNote = isHybrid
+    ? `Saved Hybrid Font family · ${assets.length} style${assets.length === 1 ? '' : 's'} (${totalKb} KB) stored locally in Folio.`
+    : `Uploaded Studio Font · ${assets.length} file${assets.length === 1 ? '' : 's'} (${totalKb} KB) stored locally in Folio.`;
+
+  return {
+    canonicalFamily: familyName,
+    rawPdfFonts: rawPdfFontsSet.size > 0 ? Array.from(rawPdfFontsSet) : assets.map((a) => a.fileName),
+    hasEmbeddedVectorFont: extractedChars.length > 0,
+    embeddedSourceNote: persistedSourceNote || fallbackNote,
+    metrics: {
+      unitsPerEm: 1000,
+      ascender: metricsAscender,
+      descender: metricsDescender,
+      capHeight: metricsCapHeight,
+      xHeight: metricsXHeight,
+      avgAdvanceWidth: totalAdvCount > 0 ? Math.round(totalAdv / totalAdvCount) : 540,
+    },
+    activeStyle,
+    detectedStyles,
+    glyphsByStyle,
+    estimatedRegularStemWidth,
+    styleStemWidths,
+    glyphs: glyphsByStyle.regular,
+    extractedChars,
+    missingChars,
+    documentTextChars: extractedChars,
+  };
 }
 
 /**

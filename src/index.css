@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -16,6 +17,28 @@
   --color-accent: #1D4ED8;
   --color-accent-hover: #1E40AF;
   --color-accent-tint: #EFF6FF;
+}
+
+:root[data-theme="warm"] {
+  --color-canvas: #EFECE6;
+  --color-paper: #FFFFFF;
+  --color-surface: #FAF8F4;
+  --color-surface-subtle: #F3EFE8;
+  --color-border-hairline: #E0D9CE;
+  --color-ink: #1C1917;
+  --color-ink-secondary: #57534E;
+  --color-ink-muted: #78716C;
+}
+
+:root[data-theme="dark"] {
+  --color-canvas: #0F131B;
+  --color-paper: #FFFFFF;
+  --color-surface: #161B26;
+  --color-surface-subtle: #1A202E;
+  --color-border-hairline: #273043;
+  --color-ink: #F1F5F9;
+  --color-ink-secondary: #CBD5E1;
+  --color-ink-muted: #94A3B8;
 }
 
 @layer base {
@@ -48,6 +71,16 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Optional subtle architectural dot grid behind floating PDF sheets */
+.canvas-dot-grid {
+  background-image: radial-gradient(circle, rgba(15, 23, 42, 0.14) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+:root[data-theme="dark"] .canvas-dot-grid {
+  background-image: radial-gradient(circle, rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+}
+
 /* Studio scrollbar refinement */
 .studio-scroll::-webkit-scrollbar {
   width: 8px;
@@ -71,11 +104,29 @@
   background-clip: padding-box;
 }
 
+:root[data-theme="dark"] .studio-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.26);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+:root[data-theme="dark"] .studio-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.42);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
 /* Crisp paper elevation for floating PDF sheets */
 .pdf-paper-shadow {
   box-shadow:
     0 1px 2px rgba(15, 23, 42, 0.06),
     0 6px 20px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme="dark"] .pdf-paper-shadow {
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.35),
+    0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
 /* Subtle selection outline animations */
