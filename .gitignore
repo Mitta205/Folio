@@ -6,3 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# V2 planning & specification docs
+SPEC.md
+EDGE_CASES.md
+UX_SPECS.md
+ARCHITECTURE.md
+AGENTS.md
